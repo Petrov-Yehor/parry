@@ -1,0 +1,728 @@
+use std::io::Write;
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+
+use crate::adapter;
+use crate::adapter::claude::{self, InstallOutcome};
+use crate::backend::select;
+use crate::core::alert;
+use crate::core::config::Config;
+use crate::core::diff::{diff, ChangeKind};
+use crate::core::gc;
+use crate::core::journal;
+use crate::core::model::Event;
+use crate::core::restore::restore;
+use crate::core::snapshot::{create_snapshot, read_meta};
+use crate::core::store::{find_project_root, log_error, store_root, unsafe_root_reason, Project};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "parry",
+    version,
+    about = "Parry: time machine for AI agent actions"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Called by the agent (reads JSON from stdin, always exits 0)
+    Hook {
+        #[arg(long)]
+        agent: String,
+        /// `pre` (default): snapshot before the command; `post`: warn after it
+        #[arg(long, default_value = "pre")]
+        event: String,
+    },
+    /// List recent snapshots of the project
+    List {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show differences between a snapshot and the current disk state
+    Diff {
+        snapshot_id: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Restore the project (or selected paths) from a snapshot
+    Restore {
+        snapshot_id: String,
+        paths: Vec<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Undo the last agent command: restore the latest snapshot (`~N` = N-th back; or only given paths)
+    Undo {
+        /// `~N` (optional, first) and/or relative paths to restore
+        args: Vec<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Take a manual snapshot
+    Snapshot {
+        #[arg(short = 'm', long)]
+        message: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Install the agent hook
+    Install {
+        target: String,
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
+    /// Uninstall the agent hook
+    Uninstall {
+        target: String,
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
+    /// Garbage-collect old snapshots
+    Gc {
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        max_age: Option<u64>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Diagnose the installation
+    Doctor {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
+pub fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Hook { .. } => Ok(()),
+        Command::List { project, limit } => cmd_list(project, limit),
+        Command::Diff {
+            snapshot_id,
+            project,
+        } => cmd_diff(snapshot_id, project),
+        Command::Restore {
+            snapshot_id,
+            paths,
+            project,
+        } => cmd_restore(snapshot_id, paths, project),
+        Command::Undo { args, project } => cmd_undo(args, project),
+        Command::Snapshot { message, project } => cmd_snapshot(message, project),
+        Command::Install {
+            target,
+            settings,
+            bin,
+        } => cmd_install(target, settings, bin),
+        Command::Uninstall { target, settings } => cmd_uninstall(target, settings),
+        Command::Gc {
+            keep,
+            max_age,
+            project,
+        } => cmd_gc(keep, max_age, project),
+        Command::Doctor { project } => cmd_doctor(project),
+    }
+}
+
+fn open_project(project: Option<PathBuf>) -> Result<Project> {
+    let cwd = match project {
+        Some(p) => p,
+        None => std::env::current_dir().context("cannot determine current directory")?,
+    };
+    let root = find_project_root(&cwd)?;
+    Project::open(&root)
+}
+
+/// Minimum length of an ID prefix.
+const MIN_PREFIX: usize = 4;
+
+/// Parse `~N` (N >= 1).
+fn parse_back(input: &str) -> Option<usize> {
+    let n: usize = input.strip_prefix('~')?.parse().ok()?;
+    (n >= 1).then_some(n)
+}
+
+/// Resolve `latest`, `~N` (N-th snapshot back, `pre-restore` ones skipped),
+/// an exact ID, or a unique ID prefix (at least 4 characters).
+fn resolve_snapshot_id(project: &Project, input: &str) -> Result<String> {
+    let existing = gc::list_existing(project);
+    if input == "latest" {
+        return existing
+            .into_iter()
+            .next()
+            .map(|m| m.id)
+            .ok_or_else(|| anyhow!("no snapshots available"));
+    }
+    if input.starts_with('~') {
+        let n =
+            parse_back(input).ok_or_else(|| anyhow!("bad '{}': expected ~N with N >= 1", input))?;
+        let total = existing
+            .iter()
+            .filter(|m| m.action != "pre-restore")
+            .count();
+        return existing
+            .into_iter()
+            .filter(|m| m.action != "pre-restore")
+            .nth(n - 1)
+            .map(|m| m.id)
+            .ok_or_else(|| anyhow!("only {total} snapshot(s) available, cannot go back {n}"));
+    }
+    let meta_path = project.snapshots_dir().join(input).join("meta.json");
+    if meta_path.exists() {
+        return Ok(input.to_string());
+    }
+    if input.chars().count() < MIN_PREFIX {
+        bail!(
+            "snapshot ID prefix '{}' is too short (minimum {} characters)",
+            input,
+            MIN_PREFIX
+        );
+    }
+    let matches: Vec<String> = existing
+        .into_iter()
+        .map(|m| m.id)
+        .filter(|id| id.starts_with(input))
+        .collect();
+    match matches.len() {
+        0 => Err(anyhow!("no snapshot matches '{}'", input)),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(anyhow!(
+            "ambiguous snapshot prefix '{}': matches {}",
+            input,
+            matches.join(", ")
+        )),
+    }
+}
+
+fn cmd_undo(args: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let (spec, paths) = match args.split_first() {
+        Some((first, rest)) if first.starts_with('~') => (first.clone(), rest.to_vec()),
+        _ => ("~1".to_string(), args),
+    };
+    let id = resolve_snapshot_id(&project, &spec)?;
+    println!("Undoing to snapshot {id}");
+    print_restore(&project, &id, &paths)
+}
+
+fn print_restore(project: &Project, id: &str, paths: &[String]) -> Result<()> {
+    let report = restore(project, id, paths)?;
+    println!("Pre-restore snapshot: {}", report.pre_restore_id);
+    println!("Restored: {} entries", report.restored.len());
+    println!("Removed: {} entries", report.removed.len());
+    for p in &report.restored {
+        println!("  restored {p}");
+    }
+    for p in &report.removed {
+        println!("  removed  {p}");
+    }
+    Ok(())
+}
+
+/// True if the command's FIRST word is the parry binary (by name or by
+/// current_exe path). The only place where the command text is inspected
+/// (SPEC 3.1 exception): `parry undo` run by the agent must not snapshot the
+/// already-broken state.
+pub fn is_own_command(cmd: &str) -> bool {
+    let t = cmd.trim_start();
+    let first = match t.chars().next() {
+        Some(q @ ('"' | '\'')) => match t[1..].find(q) {
+            Some(end) => &t[1..1 + end],
+            None => return false,
+        },
+        Some(_) => t.split_whitespace().next().unwrap_or(""),
+        None => return false,
+    };
+    let path = std::path::Path::new(first);
+    if path.file_name().and_then(|n| n.to_str()) == Some("parry") {
+        return true;
+    }
+    match (std::env::current_exe(), std::fs::canonicalize(path)) {
+        (Ok(exe), Ok(p)) => std::fs::canonicalize(exe).map(|e| e == p).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn truncate_command(cmd: &str, max: usize) -> String {
+    let cleaned: String = cmd
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() <= max {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn cmd_list(project: Option<PathBuf>, limit: usize) -> Result<()> {
+    let project = open_project(project)?;
+    let entries = journal::read_all(&project)?;
+    let mut rows: Vec<(String, String, String, String, String, usize, String)> = Vec::new();
+    for entry in entries.into_iter().rev() {
+        let meta_path = project
+            .snapshots_dir()
+            .join(&entry.snapshot_id)
+            .join("meta.json");
+        if !meta_path.exists() {
+            continue;
+        }
+        let (ms, n_entries) = read_meta(&project, &entry.snapshot_id)
+            .map(|m| (m.duration_ms, m.entries.len()))
+            .unwrap_or((0, 0));
+        let ms = if ms == 0 {
+            "<1".to_string()
+        } else {
+            ms.to_string()
+        };
+        rows.push((
+            entry.snapshot_id.clone(),
+            entry.ts.clone(),
+            entry.agent.clone(),
+            entry.action.clone(),
+            ms,
+            n_entries,
+            truncate_command(entry.command.as_deref().unwrap_or(""), 60),
+        ));
+        if rows.len() >= limit {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        println!("No snapshots.");
+        return Ok(());
+    }
+    let id_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(2).max(2);
+    let time_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(4).max(4);
+    let agent_w = rows.iter().map(|r| r.2.len()).max().unwrap_or(5).max(5);
+    let action_w = rows.iter().map(|r| r.3.len()).max().unwrap_or(6).max(6);
+    let ms_w = rows.iter().map(|r| r.4.len()).max().unwrap_or(2).max(2);
+    println!(
+        "{:<id_w$}  {:<time_w$}  {:<agent_w$}  {:<action_w$}  {:>ms_w$}  {:>7}  COMMAND",
+        "ID",
+        "TIME",
+        "AGENT",
+        "ACTION",
+        "MS",
+        "ENTRIES",
+        id_w = id_w,
+        time_w = time_w,
+        agent_w = agent_w,
+        action_w = action_w,
+        ms_w = ms_w,
+    );
+    for (id, ts, agent, action, ms, n, cmd) in rows {
+        println!(
+            "{:<id_w$}  {:<time_w$}  {:<agent_w$}  {:<action_w$}  {:>ms_w$}  {:>7}  {}",
+            id,
+            ts,
+            agent,
+            action,
+            ms,
+            n,
+            cmd,
+            id_w = id_w,
+            time_w = time_w,
+            agent_w = agent_w,
+            action_w = action_w,
+            ms_w = ms_w,
+        );
+    }
+    Ok(())
+}
+
+fn cmd_diff(snapshot_id: String, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let id = resolve_snapshot_id(&project, &snapshot_id)?;
+    let meta = read_meta(&project, &id)?;
+    let changes = diff(&project, &meta)?;
+    if changes.is_empty() {
+        println!("No changes.");
+        return Ok(());
+    }
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut deleted = 0usize;
+    for change in &changes {
+        let (tag, path) = match change.kind {
+            ChangeKind::Added => {
+                added += 1;
+                ("A", &change.path)
+            }
+            ChangeKind::Modified => {
+                modified += 1;
+                ("M", &change.path)
+            }
+            ChangeKind::Deleted => {
+                deleted += 1;
+                ("D", &change.path)
+            }
+        };
+        println!("{} {}", tag, path);
+    }
+    println!(
+        "{} added, {} modified, {} deleted",
+        added, modified, deleted
+    );
+    Ok(())
+}
+
+fn cmd_restore(snapshot_id: String, paths: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let id = resolve_snapshot_id(&project, &snapshot_id)?;
+    print_restore(&project, &id, &paths)
+}
+
+fn cmd_snapshot(message: Option<String>, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let ev = Event {
+        cwd: project.root.clone(),
+        agent: "manual".to_string(),
+        session_id: None,
+        action: "manual".to_string(),
+        command: message,
+    };
+    let meta = create_snapshot(&project, &ev)?;
+    let backend = select(&project.root);
+    println!(
+        "Snapshot {} ({} entries, {} ms, backend {})",
+        meta.id,
+        meta.entries.len(),
+        meta.duration_ms,
+        backend.name()
+    );
+    Ok(())
+}
+
+fn cmd_install(target: String, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<()> {
+    if target != "claude-code" {
+        bail!(
+            "unsupported target '{}' (only 'claude-code' is supported)",
+            target
+        );
+    }
+    let settings_path = settings.unwrap_or_else(claude::default_settings_path);
+    let bin_path = match bin {
+        Some(p) => p,
+        None => std::env::current_exe()
+            .context("cannot determine current executable path")?
+            .canonicalize()
+            .context("cannot canonicalize current executable path")?,
+    };
+    let outcome = claude::install(&settings_path, &bin_path)?;
+    let label = match outcome {
+        InstallOutcome::Installed => "Installed",
+        InstallOutcome::Updated => "Updated",
+        InstallOutcome::AlreadyInstalled => "Already installed",
+    };
+    println!("{}: {}", label, settings_path.display());
+    if claude::install_command(&settings_path, &bin_path)? {
+        println!(
+            "Installed /parry command: {}",
+            claude::command_path(&settings_path).display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_uninstall(target: String, settings: Option<PathBuf>) -> Result<()> {
+    if target != "claude-code" {
+        bail!(
+            "unsupported target '{}' (only 'claude-code' is supported)",
+            target
+        );
+    }
+    let settings_path = settings.unwrap_or_else(claude::default_settings_path);
+    let removed = claude::uninstall(&settings_path)?;
+    if claude::uninstall_command(&settings_path)? {
+        println!(
+            "Removed /parry command: {}",
+            claude::command_path(&settings_path).display()
+        );
+    }
+    if removed {
+        println!("Removed: {}", settings_path.display());
+    } else {
+        println!("Nothing to remove: {}", settings_path.display());
+    }
+    Ok(())
+}
+
+fn cmd_gc(keep: Option<usize>, max_age: Option<u64>, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let cfg = Config::load(&project.store);
+    let report = gc::gc(
+        &project,
+        keep.unwrap_or(cfg.keep),
+        max_age.unwrap_or(cfg.max_age_hours),
+    )?;
+    if report.skipped_locked {
+        println!("Skipped: project is locked");
+    } else {
+        println!("Removed {}, kept {}", report.removed, report.kept);
+    }
+    Ok(())
+}
+
+fn cmd_doctor(project: Option<PathBuf>) -> Result<()> {
+    let store = store_root();
+    println!("Parry version: {}", env!("CARGO_PKG_VERSION"));
+    println!("Store: {}", store.display());
+
+    let writable = {
+        let _ = std::fs::create_dir_all(&store);
+        let probe = store.join(format!(".parry-doctor-{}", std::process::id()));
+        match std::fs::File::create(&probe) {
+            Ok(mut f) => {
+                let _ = f.write_all(b"ok");
+                let _ = std::fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    println!("Store writable: {}", if writable { "yes" } else { "no" });
+
+    let project = open_project(project)?;
+    println!("Project root: {}", project.root.display());
+    println!("Project id: {}", project.id);
+
+    #[cfg(target_os = "macos")]
+    {
+        let fs = crate::backend::apfs::fs_type_name(&project.root)
+            .unwrap_or_else(|_| "unknown".to_string());
+        println!("Filesystem: {}", fs);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        println!("Filesystem: unknown");
+    }
+
+    let backend = select(&project.root);
+    println!("Backend: {}", backend.name());
+
+    let count = gc::list_existing(&project).len();
+    println!("Snapshots: {}", count);
+
+    let settings = claude::default_settings_path();
+    for (event, ok) in claude::hook_status(&settings) {
+        println!(
+            "Claude Code hook {}: {}",
+            event,
+            if ok { "yes" } else { "no" }
+        );
+    }
+    println!(
+        "Claude Code /parry command: {}",
+        if claude::command_installed(&settings) {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    Ok(())
+}
+
+pub fn run_hook(agent: &str, event: &str, stdin_text: &str) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if event == "post" {
+            try_post_hook(agent, stdin_text)
+        } else {
+            try_hook(agent, stdin_text)
+        }
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log_error(&store_root(), &format!("hook error: {:#}", e));
+        }
+        Err(_) => {
+            log_error(&store_root(), "hook error: panic");
+        }
+    }
+}
+
+/// PostToolUse: warn (JSON `systemMessage` on stdout) if the command did a lot
+/// of damage. Silent on any doubt (no link, over budget, errors -> log).
+fn try_post_hook(agent: &str, stdin_text: &str) -> Result<()> {
+    if agent != "claude-code" {
+        return Err(anyhow!("unknown agent '{}'", agent));
+    }
+    let Some(tid) = claude::tool_use_id(stdin_text) else {
+        return Ok(());
+    };
+    let root = find_project_root(&claude::payload_cwd(stdin_text)?)?;
+    let project = Project::open(&root)?;
+    let Some(snapshot_id) = alert::take(&project, &tid) else {
+        return Ok(());
+    };
+    let meta = read_meta(&project, &snapshot_id)?;
+    let budget = std::env::var("PARRY_ALERT_BUDGET_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(alert::DEFAULT_BUDGET);
+    let Some(summary) = alert::quick_check(&project, &meta, budget) else {
+        return Ok(());
+    };
+    if let Some(msg) = alert::warning(&summary, &Config::load(&project.store)) {
+        println!("{}", serde_json::json!({ "systemMessage": msg }));
+    }
+    Ok(())
+}
+
+fn try_hook(agent: &str, stdin_text: &str) -> Result<()> {
+    let adapter = adapter::by_name(agent).ok_or_else(|| anyhow!("unknown agent '{}'", agent))?;
+    let ev = adapter.parse_event(stdin_text)?;
+    if ev.command.as_deref().is_some_and(is_own_command) {
+        return Ok(());
+    }
+    let root = find_project_root(&ev.cwd)?;
+
+    if let Some(reason) = unsafe_root_reason(&root) {
+        return Err(anyhow!("refusing to snapshot: {reason}"));
+    }
+
+    let project = Project::open(&root)?;
+    let meta = create_snapshot(&project, &ev)?;
+    if let Some(tid) = claude::tool_use_id(stdin_text) {
+        if let Err(e) = alert::remember(&project, &tid, &meta.id) {
+            log_error(
+                &project.store,
+                &format!("hook: cannot link tool_use_id: {e:#}"),
+            );
+        }
+    }
+
+    let count = journal::read_all(&project)?.len();
+    if count > 0 && count % 20 == 0 {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("gc")
+                .arg("--project")
+                .arg(&root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::reflink::ReflinkBackend;
+    use crate::core::snapshot::create_snapshot_with;
+    use tempfile::tempdir;
+
+    #[test]
+    fn truncate_short_command_unchanged() {
+        assert_eq!(truncate_command("ls -la", 60), "ls -la");
+    }
+
+    #[test]
+    fn truncate_long_command_adds_ellipsis() {
+        let long = "a".repeat(100);
+        let out = truncate_command(&long, 10);
+        assert_eq!(out.chars().count(), 11);
+        assert!(out.ends_with('…'));
+    }
+
+    #[test]
+    fn truncate_replaces_newlines() {
+        assert_eq!(truncate_command("a\nb\r\nc", 60), "a b  c");
+    }
+
+    fn make_project_with_snapshots(n: usize) -> (tempfile::TempDir, tempfile::TempDir, Project) {
+        let store = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), b"hello").unwrap();
+        let project = Project::open_in(store.path(), root.path()).unwrap();
+        for _ in 0..n {
+            let ev = Event {
+                cwd: project.root.clone(),
+                agent: "test".to_string(),
+                session_id: None,
+                action: "test".to_string(),
+                command: None,
+            };
+            create_snapshot_with(&project, &ev, &ReflinkBackend, &Default::default()).unwrap();
+        }
+        (store, root, project)
+    }
+
+    #[test]
+    fn resolve_exact_id() {
+        let (_s, _r, project) = make_project_with_snapshots(1);
+        let id = gc::list_existing(&project)[0].id.clone();
+        assert_eq!(resolve_snapshot_id(&project, &id).unwrap(), id);
+    }
+
+    #[test]
+    fn resolve_prefix_unique() {
+        let (_s, _r, project) = make_project_with_snapshots(1);
+        let id = gc::list_existing(&project)[0].id.clone();
+        assert_eq!(
+            resolve_snapshot_id(&project, &id[..id.len() - 1]).unwrap(),
+            id
+        );
+    }
+
+    #[test]
+    fn resolve_ambiguous_prefix_errors() {
+        let (_s, _r, project) = make_project_with_snapshots(2);
+        // Ids share the leading digits of the epoch-ms timestamp.
+        assert!(resolve_snapshot_id(&project, "1").is_err());
+    }
+
+    #[test]
+    fn resolve_latest() {
+        let (_s, _r, project) = make_project_with_snapshots(2);
+        let newest = gc::list_existing(&project)[0].id.clone();
+        assert_eq!(resolve_snapshot_id(&project, "latest").unwrap(), newest);
+    }
+
+    #[test]
+    fn resolve_missing_errors() {
+        let (_s, _r, project) = make_project_with_snapshots(1);
+        assert!(resolve_snapshot_id(&project, "zzzzzzzz").is_err());
+    }
+}
+
+#[cfg(test)]
+mod v02_tests {
+    use super::*;
+
+    #[test]
+    fn own_command_detection_is_first_word_only() {
+        assert!(is_own_command("parry undo"));
+        assert!(is_own_command("  /usr/local/bin/parry restore x"));
+        assert!(is_own_command("\"/a b/parry\" undo"));
+        assert!(!is_own_command("ls && parry undo"));
+        assert!(!is_own_command("PARRY_STORE=x parry undo"));
+        assert!(!is_own_command("echo parry"));
+        assert!(!is_own_command("parryx undo"));
+        assert!(!is_own_command(""));
+    }
+
+    #[test]
+    fn parse_back_accepts_only_positive_n() {
+        assert_eq!(parse_back("~1"), Some(1));
+        assert_eq!(parse_back("~12"), Some(12));
+        assert_eq!(parse_back("~0"), None);
+        assert_eq!(parse_back("~x"), None);
+        assert_eq!(parse_back("3"), None);
+    }
+}

@@ -1,0 +1,994 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::json;
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn au(store: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_parry"));
+    cmd.env("PARRY_STORE", store);
+    cmd.env("PARRY_NO_TRASH", "1");
+    cmd
+}
+
+fn hook(store: &Path, cwd: &Path, command: &str) {
+    let mut child = au(store)
+        .arg("hook")
+        .arg("--agent")
+        .arg("claude-code")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parry hook");
+
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "session_id": "t",
+        "tool_name": "Bash",
+        "tool_input": { "command": command }
+    });
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(payload.to_string().as_bytes())
+            .expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait parry hook");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "hook must exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "hook stdout must be empty, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+fn project_dirs(store: &Path) -> Vec<PathBuf> {
+    let projects = store.join("projects");
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&projects) {
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+fn latest_snapshot_id(store: &Path) -> String {
+    let dirs = project_dirs(store);
+    assert_eq!(
+        dirs.len(),
+        1,
+        "expected exactly one project dir, got {:?}",
+        dirs
+    );
+    let journal = dirs[0].join("journal.jsonl");
+    let text = fs::read_to_string(&journal).expect("read journal");
+    let last = text
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .expect("journal has at least one line");
+    let v: serde_json::Value = serde_json::from_str(last).expect("parse journal line");
+    v.get("snapshot_id")
+        .and_then(|x| x.as_str())
+        .expect("snapshot_id field")
+        .to_string()
+}
+
+fn journal_line_count(store: &Path) -> usize {
+    let dirs = project_dirs(store);
+    assert_eq!(dirs.len(), 1);
+    let text = fs::read_to_string(dirs[0].join("journal.jsonl")).expect("read journal");
+    text.lines().filter(|l| !l.trim().is_empty()).count()
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    let status = Command::new("cp")
+        .arg("-R")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .expect("spawn cp");
+    assert!(status.success(), "cp -R failed");
+}
+
+fn assert_same_tree(a: &Path, b: &Path) {
+    let out = Command::new("diff")
+        .arg("-r")
+        .arg("-x")
+        .arg(".git")
+        .arg("-x")
+        .arg("node_modules")
+        .arg(a)
+        .arg(b)
+        .output()
+        .expect("spawn diff");
+    assert!(
+        out.status.success(),
+        "trees differ:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+fn make_project() -> TempDir {
+    let td = TempDir::new().expect("tempdir");
+    let root = td.path().canonicalize().expect("canonicalize");
+
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    fs::create_dir_all(root.join("src/nested/deep")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(root.join("src/nested/deep/file.txt"), "hello\n").unwrap();
+    fs::write(root.join("src/nested/b.bin"), [0u8, 1, 2, 0xff, 0x00]).unwrap();
+
+    std::os::unix::fs::symlink("src", root.join("link")).unwrap();
+
+    fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(root.join("README.md"), "# readme\n").unwrap();
+
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::write(
+        root.join("node_modules/pkg/index.js"),
+        "module.exports={}\n",
+    )
+    .unwrap();
+
+    td
+}
+
+fn run_ok(cmd: &mut Command) -> std::process::Output {
+    let out = cmd.output().expect("spawn");
+    assert!(
+        out.status.success(),
+        "command failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+// ---------------------------------------------------------------------------
+// (1) full_cycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn full_cycle() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    let orig_td = TempDir::new().unwrap();
+    let orig = orig_td.path().join("orig");
+    copy_dir(&proj, &orig);
+
+    hook(store.path(), &proj, "rm -rf src .env");
+    let id = latest_snapshot_id(store.path());
+
+    fs::remove_dir_all(proj.join("src")).unwrap();
+    fs::remove_file(proj.join(".env")).unwrap();
+    fs::write(proj.join("junk.txt"), "junk\n").unwrap();
+    fs::write(proj.join(".git/HEAD"), "ref: changed\n").unwrap();
+
+    let out = run_ok(
+        au(store.path())
+            .arg("restore")
+            .arg(&id)
+            .arg("--project")
+            .arg(&proj),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Pre-restore snapshot"),
+        "restore stdout should mention pre-restore snapshot, got: {}",
+        stdout
+    );
+
+    assert!(
+        !proj.join("junk.txt").exists(),
+        "junk.txt should be removed"
+    );
+    assert_same_tree(&proj, &orig);
+
+    let head = fs::read_to_string(proj.join(".git/HEAD")).unwrap();
+    assert!(
+        head.contains("ref: changed"),
+        ".git must be untouched, got: {}",
+        head
+    );
+
+    let list = run_ok(au(store.path()).arg("list").arg("--project").arg(&proj));
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("pre-restore"),
+        "list should show a pre-restore entry, got: {}",
+        list_out
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (2) selective_restore
+// ---------------------------------------------------------------------------
+
+#[test]
+fn selective_restore() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    run_ok(
+        au(store.path())
+            .arg("snapshot")
+            .arg("-m")
+            .arg("x")
+            .arg("--project")
+            .arg(&proj),
+    );
+    let id = latest_snapshot_id(store.path());
+
+    fs::remove_file(proj.join(".env")).unwrap();
+    fs::write(proj.join("src/main.rs"), "changed\n").unwrap();
+
+    run_ok(
+        au(store.path())
+            .arg("restore")
+            .arg(&id)
+            .arg(".env")
+            .arg("--project")
+            .arg(&proj),
+    );
+
+    assert_eq!(fs::read_to_string(proj.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "changed\n"
+    );
+
+    // Rejections
+    let bad1 = au(store.path())
+        .arg("restore")
+        .arg(&id)
+        .arg("../outside")
+        .arg("--project")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!bad1.status.success(), "restore ../outside must fail");
+
+    let bad2 = au(store.path())
+        .arg("restore")
+        .arg(&id)
+        .arg(".git")
+        .arg("--project")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!bad2.status.success(), "restore .git must fail");
+
+    let bad3 = au(store.path())
+        .arg("restore")
+        .arg(&id)
+        .arg(".git/HEAD")
+        .arg("--project")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!bad3.status.success(), "restore .git/HEAD must fail");
+
+    // Project unchanged by failures
+    assert_eq!(fs::read_to_string(proj.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(proj.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (3) hook_is_failsafe
+// ---------------------------------------------------------------------------
+
+fn run_hook_raw(store: &Path, args: &[&str], stdin_data: &str) -> std::process::Output {
+    let mut child = au(store)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parry hook");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(stdin_data.as_bytes()).unwrap();
+    }
+    child.wait_with_output().expect("wait")
+}
+
+#[test]
+fn hook_is_failsafe() {
+    let store = TempDir::new().unwrap();
+
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["hook", "--agent", "claude-code"], ""),
+        (vec!["hook", "--agent", "claude-code"], "{bad json"),
+        (
+            vec!["hook", "--agent", "claude-code"],
+            r#"{"tool_name":"Bash"}"#,
+        ),
+        (
+            vec!["hook", "--agent", "claude-code"],
+            r#"{"cwd":"/definitely/not/exist"}"#,
+        ),
+        (vec!["hook", "--agent", "nope"], "{}"),
+        (vec!["hook"], "{}"),
+        (vec!["hook", "--bogus"], "{}"),
+    ];
+
+    for (args, stdin_data) in cases {
+        let out = run_hook_raw(store.path(), &args, stdin_data);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={:?} stdin={:?} must exit 0; stderr={}",
+            args,
+            stdin_data,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "args={:?} stdin={:?} stdout must be empty, got: {}",
+            args,
+            stdin_data,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    let log = store.path().join("logs/parry.log");
+    assert!(log.exists(), "logs/parry.log must exist");
+    let meta = fs::metadata(&log).unwrap();
+    assert!(meta.len() > 0, "logs/parry.log must be non-empty");
+}
+
+// ---------------------------------------------------------------------------
+// (4) hook_from_subdir_uses_git_root
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hook_from_subdir_uses_git_root() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    let sub = proj.join("src/nested");
+
+    hook(store.path(), &sub, "echo from-subdir");
+
+    assert_eq!(journal_line_count(store.path()), 1);
+
+    let list = run_ok(au(store.path()).arg("list").arg("--project").arg(&proj));
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("echo from-subdir"),
+        "list should contain command text, got: {}",
+        list_out
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (5) install_uninstall
+// ---------------------------------------------------------------------------
+
+#[test]
+fn install_uninstall() {
+    let td = TempDir::new().unwrap();
+    let settings = td.path().join("settings.json");
+    let original = json!({
+        "model": "x",
+        "permissions": { "allow": ["Bash(ls)"] },
+        "hooks": {
+            "PreToolUse": [
+                { "matcher": "Write", "hooks": [ { "type": "command", "command": "/bin/foreign-write" } ] },
+                { "matcher": "Bash",  "hooks": [ { "type": "command", "command": "/bin/foreign-bash" } ] }
+            ],
+            "PostToolUse": [
+                { "matcher": "*", "hooks": [ { "type": "command", "command": "/bin/post" } ] }
+            ]
+        }
+    });
+    let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+    fs::write(&settings, &original_bytes).unwrap();
+
+    run_ok(
+        au(td.path())
+            .arg("install")
+            .arg("claude-code")
+            .arg("--settings")
+            .arg(&settings)
+            .arg("--bin")
+            .arg("/opt/test/parry"),
+    );
+
+    let bak = td.path().join("settings.json.parry.bak");
+    assert!(bak.exists(), "backup must exist");
+    assert_eq!(
+        fs::read(&bak).unwrap(),
+        original_bytes,
+        "backup must equal original"
+    );
+
+    let text = fs::read_to_string(&settings).unwrap();
+    assert!(
+        text.contains("/opt/test/parry hook --agent claude-code"),
+        "our hook must be present"
+    );
+    assert!(text.contains("/bin/foreign-write"));
+    assert!(text.contains("/bin/foreign-bash"));
+    assert!(text.contains("/bin/post"));
+
+    // Second install: no duplicate
+    run_ok(
+        au(td.path())
+            .arg("install")
+            .arg("claude-code")
+            .arg("--settings")
+            .arg(&settings)
+            .arg("--bin")
+            .arg("/opt/test/parry"),
+    );
+    let text2 = fs::read_to_string(&settings).unwrap();
+    let count = text2.matches("hook --agent claude-code").count();
+    assert_eq!(
+        count, 3,
+        "exactly one hook per event expected, got {}",
+        count
+    );
+    assert_eq!(
+        fs::read(&bak).unwrap(),
+        original_bytes,
+        "backup must be unchanged after second install"
+    );
+
+    // Uninstall
+    run_ok(
+        au(td.path())
+            .arg("uninstall")
+            .arg("claude-code")
+            .arg("--settings")
+            .arg(&settings),
+    );
+    let final_text = fs::read_to_string(&settings).unwrap();
+    assert!(
+        !final_text.contains("hook --agent claude-code"),
+        "our hook must be removed"
+    );
+    let final_val: serde_json::Value = serde_json::from_str(&final_text).unwrap();
+    assert_eq!(
+        final_val, original,
+        "settings must equal original after uninstall"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (6) exdev_branch (library level)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exdev_branch() {
+    use parry::backend::reflink::ReflinkBackend;
+    use parry::core::gc::gc;
+    use parry::core::model::Event;
+    use parry::core::restore::restore_with;
+    use parry::core::snapshot::{create_snapshot_with, tree_dir, SnapshotOptions};
+    use parry::core::store::Project;
+
+    let store_td = TempDir::new().unwrap();
+    let root_td = TempDir::new().unwrap();
+    let ext_td = TempDir::new().unwrap();
+
+    let root = root_td.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.txt"), "a\n").unwrap();
+    fs::write(root.join("src/b.txt"), "b\n").unwrap();
+
+    let project = Project::open_in(store_td.path(), &root).expect("open project");
+
+    let ev = Event {
+        cwd: root.clone(),
+        agent: "test".to_string(),
+        session_id: None,
+        action: "test".to_string(),
+        command: None,
+    };
+    let opts = SnapshotOptions {
+        force_exdev: true,
+        external_base: Some(ext_td.path().to_path_buf()),
+        ..Default::default()
+    };
+    let meta = create_snapshot_with(&project, &ev, &ReflinkBackend, &opts).expect("snapshot");
+
+    // meta.json and journal.jsonl live under store_tmp
+    let snap_dir = project.snapshots_dir().join(&meta.id);
+    assert!(snap_dir.join("meta.json").exists(), "meta.json under store");
+    assert!(
+        project.dir().join("journal.jsonl").exists(),
+        "journal.jsonl under store"
+    );
+
+    // external_tree_dir points into ext_tmp and exists
+    let ext = meta
+        .external_tree_dir
+        .as_ref()
+        .expect("external_tree_dir set");
+    assert!(
+        Path::new(ext).starts_with(ext_td.path())
+            || Path::new(ext).starts_with(ext_td.path().canonicalize().unwrap()),
+        "external_tree_dir should be under ext_tmp, got {}",
+        ext
+    );
+    assert!(Path::new(ext).exists(), "external tree dir must exist");
+
+    // local snap dir has no 'tree'
+    assert!(
+        !snap_dir.join("tree").exists(),
+        "local snap dir must not contain 'tree' when EXDEV"
+    );
+
+    // Delete a file, restore brings it back
+    fs::remove_file(root.join("src/a.txt")).unwrap();
+    restore_with(&project, &meta.id, &[], &ReflinkBackend, false).expect("restore");
+    assert_eq!(fs::read_to_string(root.join("src/a.txt")).unwrap(), "a\n");
+
+    // Create 5 more normal snapshots
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        create_snapshot_with(&project, &ev, &ReflinkBackend, &SnapshotOptions::default())
+            .expect("snapshot");
+    }
+
+    let journal_before = journal_line_count(store_td.path());
+
+    // gc with keep=1: min-5 rule keeps 5 newest, so the external (oldest) is removed
+    let report = gc(&project, 1, 24).expect("gc");
+    assert!(
+        report.removed >= 1,
+        "gc should remove at least the external snapshot"
+    );
+
+    assert!(
+        !Path::new(ext).exists(),
+        "external snapshot dir should be removed by gc"
+    );
+
+    let journal_after = journal_line_count(store_td.path());
+    assert_eq!(
+        journal_before, journal_after,
+        "journal is append-only; gc must not rewrite it"
+    );
+
+    // Silence unused import warning for tree_dir if not used elsewhere
+    let _ = tree_dir;
+}
+
+// ---------------------------------------------------------------------------
+// (7) gc_cli
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_cli() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    for i in 0..7 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        run_ok(
+            au(store.path())
+                .arg("snapshot")
+                .arg("-m")
+                .arg(format!("s{}", i))
+                .arg("--project")
+                .arg(&proj),
+        );
+    }
+
+    let out = run_ok(
+        au(store.path())
+            .arg("gc")
+            .arg("--keep")
+            .arg("1")
+            .arg("--project")
+            .arg(&proj),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Removed 2"),
+        "gc output should contain 'Removed 2', got: {}",
+        stdout
+    );
+
+    let list = run_ok(au(store.path()).arg("list").arg("--project").arg(&proj));
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    let lines = list_out
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("ID"))
+        .count();
+    assert_eq!(lines, 5, "list should show 5 snapshots, got: {}", list_out);
+}
+
+// ---------------------------------------------------------------------------
+// (8) doctor_and_diff
+// ---------------------------------------------------------------------------
+
+#[test]
+fn doctor_and_diff() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    let doc = run_ok(au(store.path()).arg("doctor").arg("--project").arg(&proj));
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains(&store.path().to_string_lossy().to_string()),
+        "doctor should print store path, got: {}",
+        doc_out
+    );
+
+    run_ok(
+        au(store.path())
+            .arg("snapshot")
+            .arg("-m")
+            .arg("d")
+            .arg("--project")
+            .arg(&proj),
+    );
+    let id = latest_snapshot_id(store.path());
+
+    fs::remove_file(proj.join("README.md")).unwrap();
+
+    let diff = run_ok(
+        au(store.path())
+            .arg("diff")
+            .arg(&id)
+            .arg("--project")
+            .arg(&proj),
+    );
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_out
+            .lines()
+            .any(|l| l.starts_with("D ") && l.contains("README.md")),
+        "diff should print 'D README.md', got: {}",
+        diff_out
+    );
+    assert!(
+        diff_out.to_lowercase().contains("summary") || diff_out.contains("1 "),
+        "diff should print a summary, got: {}",
+        diff_out
+    );
+}
+
+// ---------------------------------------------------------------------------
+// (9) hook refuses overly broad roots
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hook_refuses_broad_roots() {
+    let store = TempDir::new().unwrap();
+    hook(store.path(), Path::new("/tmp"), "rm -rf x");
+    let log = fs::read_to_string(store.path().join("logs/parry.log")).expect("parry.log");
+    assert!(
+        log.contains("too broad"),
+        "log should explain the refusal, got: {log}"
+    );
+    assert!(
+        !store.path().join("projects").exists()
+            || fs::read_dir(store.path().join("projects"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no project must be created for a refused root"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// v0.2: parry undo, ID prefixes, hook skips own commands
+// ---------------------------------------------------------------------------
+
+fn undo(store: &Path, proj: &Path, args: &[&str]) -> std::process::Output {
+    au(store)
+        .arg("undo")
+        .args(args)
+        .arg("--project")
+        .arg(proj)
+        .output()
+        .expect("spawn undo")
+}
+
+#[test]
+fn undo_without_id_restores_last_snapshot() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    let orig = TempDir::new().unwrap();
+    let orig_p = orig.path().join("orig");
+    copy_dir(&proj, &orig_p);
+
+    hook(store.path(), &proj, "rm -rf src .env");
+    fs::remove_dir_all(proj.join("src")).unwrap();
+    fs::remove_file(proj.join(".env")).unwrap();
+    fs::write(proj.join("junk.txt"), "x").unwrap();
+
+    let out = undo(store.path(), &proj, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_same_tree(&orig_p, &proj);
+
+    // Undo skips the pre-restore snapshot: a second undo goes to the same hook snapshot.
+    fs::write(proj.join("junk2.txt"), "y").unwrap();
+    assert!(undo(store.path(), &proj, &["~1"]).status.success());
+    assert_same_tree(&orig_p, &proj);
+}
+
+#[test]
+fn undo_tilde_n_goes_back_n_snapshots() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    fs::write(proj.join("state.txt"), "A").unwrap();
+    hook(store.path(), &proj, "step1");
+    fs::write(proj.join("state.txt"), "B").unwrap();
+    hook(store.path(), &proj, "step2");
+    fs::write(proj.join("state.txt"), "C").unwrap();
+
+    assert!(undo(store.path(), &proj, &["~2"]).status.success());
+    assert_eq!(fs::read_to_string(proj.join("state.txt")).unwrap(), "A");
+    // Only 2 hook snapshots + pre-restore: ~3 must not exist.
+    let out = undo(store.path(), &proj, &["~3"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn undo_by_path_restores_only_those_paths() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    hook(store.path(), &proj, "rm .env");
+    fs::remove_file(proj.join(".env")).unwrap();
+    fs::write(proj.join("src/main.rs"), "changed after snapshot\n").unwrap();
+
+    let out = undo(store.path(), &proj, &[".env"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(proj.join(".env")).unwrap(), "SECRET=1\n");
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "changed after snapshot\n"
+    );
+}
+
+#[test]
+fn id_prefix_unique_ambiguous_and_too_short() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    hook(store.path(), &proj, "one");
+    hook(store.path(), &proj, "two");
+    let id = latest_snapshot_id(store.path());
+
+    let diff = |arg: &str| {
+        au(store.path())
+            .arg("diff")
+            .arg(arg)
+            .arg("--project")
+            .arg(&proj)
+            .output()
+            .unwrap()
+    };
+    // Unique prefix (full id minus last char) works.
+    assert!(diff(&id[..id.len() - 1]).status.success());
+    // Common 8-digit epoch prefix is ambiguous and lists candidates.
+    let amb = diff(&id[..8]);
+    assert!(!amb.status.success());
+    let err = String::from_utf8_lossy(&amb.stderr);
+    assert!(err.contains("ambiguous") && err.contains(&id), "{err}");
+    // Shorter than 4 characters is rejected.
+    let short = diff(&id[..3]);
+    assert!(!short.status.success());
+    assert!(String::from_utf8_lossy(&short.stderr).contains("too short"));
+}
+
+#[test]
+fn hook_skips_parry_commands_but_not_chained_ones() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    hook(store.path(), &proj, "parry undo");
+    hook(store.path(), &proj, "/usr/local/bin/parry restore latest");
+    hook(store.path(), &proj, "\"/opt/My Tools/parry\" undo ~2");
+    assert!(
+        project_dirs(store.path()).is_empty(),
+        "parry commands must not snapshot"
+    );
+
+    hook(store.path(), &proj, "ls && parry undo && rm -rf src");
+    assert_eq!(journal_line_count(store.path()), 1);
+}
+
+// ---------------------------------------------------------------------------
+// v0.2: PostToolUse warning
+// ---------------------------------------------------------------------------
+
+fn pre_with_id(store: &Path, cwd: &Path, command: &str, tool_use_id: &str) {
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(), "session_id": "t", "tool_name": "Bash",
+        "tool_use_id": tool_use_id, "tool_input": { "command": command }
+    });
+    let out = pipe(
+        au(store).args(["hook", "--agent", "claude-code"]),
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+fn pipe(cmd: &mut Command, input: &str) -> std::process::Output {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn post(store: &Path, cwd: &Path, tool_use_id: &str, budget_ms: Option<&str>) -> String {
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(), "session_id": "t", "tool_name": "Bash",
+        "tool_use_id": tool_use_id, "tool_input": { "command": "x" },
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false, "isImage": false }
+    });
+    let mut cmd = au(store);
+    cmd.args(["hook", "--agent", "claude-code", "--event", "post"]);
+    if let Some(b) = budget_ms {
+        cmd.env("PARRY_ALERT_BUDGET_MS", b);
+    }
+    let out = pipe(&mut cmd, &payload.to_string());
+    assert_eq!(out.status.code(), Some(0), "post hook must exit 0");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn post_hook_alerts_on_env_deletion() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    pre_with_id(store.path(), &proj, "rm .env", "toolu_01");
+    fs::remove_file(proj.join(".env")).unwrap();
+
+    let out = post(store.path(), &proj, "toolu_01", None);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("stdout is JSON");
+    let msg = v["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.starts_with("⚠️ Parry:") && msg.contains(".env") && msg.contains("parry undo"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn post_hook_silent_when_harmless_over_budget_or_unknown_id() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    // Harmless: only a new file appears.
+    pre_with_id(store.path(), &proj, "touch new", "toolu_a");
+    fs::write(proj.join("new.txt"), "x").unwrap();
+    assert_eq!(post(store.path(), &proj, "toolu_a", None), "");
+
+    // Destructive, but the time budget is 0 ms -> silent.
+    pre_with_id(store.path(), &proj, "rm .env", "toolu_b");
+    fs::remove_file(proj.join(".env")).unwrap();
+    assert_eq!(post(store.path(), &proj, "toolu_b", Some("0")), "");
+
+    // No snapshot linked to this tool_use_id -> silent.
+    assert_eq!(post(store.path(), &proj, "toolu_unknown", None), "");
+    // Garbage payload -> silent, exit 0.
+    let out = pipe(
+        au(store.path()).args(["hook", "--agent", "claude-code", "--event", "post"]),
+        "{bad",
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn install_adds_post_hook_idempotently_and_uninstall_removes_both() {
+    let td = TempDir::new().unwrap();
+    let settings = td.path().join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/opt/old/au hook --agent claude-code"},{"type":"command","command":"/bin/foreign"}]}],
+            "PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"/bin/foreign-post"}]}]}}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        run_ok(
+            au(td.path())
+                .args(["install", "claude-code", "--settings"])
+                .arg(&settings)
+                .args(["--bin", "/opt/parry"]),
+        );
+    }
+    let text = fs::read_to_string(&settings).unwrap();
+    assert_eq!(text.matches("hook --agent claude-code").count(), 3);
+    assert!(text.contains("/opt/parry hook --agent claude-code --event post"));
+    assert!(text.contains("PostToolUseFailure"));
+    assert!(!text.contains("/opt/old/au"));
+    assert!(text.contains("/bin/foreign\"") && text.contains("/bin/foreign-post"));
+
+    run_ok(
+        au(td.path())
+            .args(["uninstall", "claude-code", "--settings"])
+            .arg(&settings),
+    );
+    let text = fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("hook --agent"));
+    assert!(text.contains("/bin/foreign\"") && text.contains("/bin/foreign-post"));
+}
+
+#[test]
+fn post_hook_alerts_for_post_tool_use_failure_payload() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    pre_with_id(store.path(), &proj, "rm .env; false", "toolu_fail");
+    fs::remove_file(proj.join(".env")).unwrap();
+
+    // PostToolUseFailure payload: `error` instead of `tool_response`.
+    let payload = json!({
+        "cwd": proj.to_string_lossy(), "session_id": "t", "tool_name": "Bash",
+        "hook_event_name": "PostToolUseFailure", "tool_use_id": "toolu_fail",
+        "tool_input": { "command": "rm .env; false" },
+        "error": "Exit code 1", "is_interrupt": false
+    });
+    let out = pipe(
+        au(store.path()).args(["hook", "--agent", "claude-code", "--event", "post"]),
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert!(v["systemMessage"].as_str().unwrap().contains(".env"));
+}

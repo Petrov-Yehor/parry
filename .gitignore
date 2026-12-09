@@ -1,0 +1,16 @@
+target/
+.aider*
+.env*
+.DS_Store
+
+# agent workflow files (local only)
+CLAUDE.md
+.claude/
+scripts/ask-*.sh
+README-START.md
+/TASK.md
+docs/TASK.md
+docs/research.md
+docs/plan.md
+docs/plan-v0.1.md
+docs/claude_review.md
