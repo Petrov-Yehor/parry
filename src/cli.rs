@@ -96,6 +96,18 @@ pub enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Run a command in a copy-on-write sandbox of the project (macOS APFS);
+    /// or `apply` / `discard` / `list`
+    #[command(args_conflicts_with_subcommands = true)]
+    Try {
+        #[command(subcommand)]
+        sub: Option<TryCmd>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// The command and its arguments (after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Create a named checkpoint (or `list` / `rm <name>`)
     #[command(args_conflicts_with_subcommands = true)]
     Checkpoint {
@@ -178,6 +190,23 @@ pub enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum TryCmd {
+    /// Copy the sandbox's changes into the project (a pre-apply snapshot is taken first)
+    Apply {
+        id: String,
+        /// Overwrite paths that were changed in the project meanwhile
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Delete a sandbox
+    Discard { id: String },
+    /// List sandboxes
+    List,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum CheckpointCmd {
     /// List checkpoints
     List {
@@ -222,6 +251,16 @@ pub fn run(cli: Cli) -> Result<()> {
         } => cmd_undo(args, reason, project),
         Command::Snapshot { message, project } => cmd_snapshot(message, project),
         Command::Wrap { project, command } => cmd_wrap(command, project),
+        Command::Try {
+            sub,
+            project,
+            command,
+        } => match sub {
+            Some(TryCmd::Apply { id, force, project }) => cmd_try_apply(&id, force, project),
+            Some(TryCmd::Discard { id }) => cmd_try_discard(&id),
+            Some(TryCmd::List) => cmd_try_list(),
+            None => cmd_try_run(command, project),
+        },
         Command::Ui { project } => crate::tui::view::run(&open_project(project)?),
         Command::Checkpoint {
             sub,
@@ -903,6 +942,125 @@ fn cmd_wrap(command: Vec<String>, project: Option<PathBuf>) -> Result<()> {
         }
     }
     std::process::exit(exit_code(&status));
+}
+
+fn cmd_try_run(command: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+    use crate::core::trial;
+    if command.is_empty() {
+        bail!("usage: parry try -- <command> [args...]");
+    }
+    let cwd = std::env::current_dir().context("current dir")?;
+    let project = open_project(project)?;
+    if let Some(r) = unsafe_root_reason(&project.root) {
+        bail!("refusing to clone {}: {r}", project.root.display());
+    }
+    let cwd_rel = cwd
+        .canonicalize()
+        .ok()
+        .and_then(|c| {
+            c.strip_prefix(&project.root)
+                .ok()
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+        })
+        .unwrap_or_default();
+    let meta = trial::create(&project.store, &project.root, &cwd_rel, &command.join(" "))?;
+    let tree = trial::tree_dir(&trial::try_dir(&project.store, &meta.id)?);
+    let run_dir = if cwd_rel.is_empty() {
+        tree.clone()
+    } else {
+        tree.join(&cwd_rel)
+    };
+    let id = meta.id.clone();
+    eprintln!(
+        "parry try {id}: sandbox cloned in {} ms: {}",
+        meta.clone_ms,
+        run_dir.display()
+    );
+    let code = match std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(&run_dir)
+        .status()
+    {
+        Ok(status) => exit_code(&status),
+        Err(e) => {
+            eprintln!("parry try: cannot run '{}': {e}", command[0]);
+            127
+        }
+    };
+    let mut meta = meta;
+    meta.exit_code = Some(code);
+    let _ = trial::write_meta(&project.store, &meta);
+
+    // stdout belongs to the command: parry reports on stderr.
+    let changes = trial::changes(&project.store, &id).unwrap_or_default();
+    if changes.is_empty() {
+        eprintln!("parry try {id}: no changes (exit code {code})");
+    } else {
+        eprintln!(
+            "parry try {id}: {} change(s) (exit code {code}):",
+            changes.len()
+        );
+        for c in changes.iter().take(50) {
+            let k = match c.kind {
+                ChangeKind::Added => "A",
+                ChangeKind::Modified => "M",
+                ChangeKind::Deleted => "D",
+            };
+            eprintln!("  {k} {}", c.path);
+        }
+        if changes.len() > 50 {
+            eprintln!("  … and {} more", changes.len() - 50);
+        }
+    }
+    eprintln!("Apply: parry try apply {id}    Discard: parry try discard {id}");
+    std::process::exit(code);
+}
+
+fn cmd_try_apply(id: &str, force: bool, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let report = crate::core::trial::apply(&project, id, force)?;
+    if report.written.is_empty() && report.removed.is_empty() {
+        println!("Nothing to apply.");
+        return Ok(());
+    }
+    println!("Pre-apply snapshot: {}", report.pre_apply_id);
+    println!("Written: {}", report.written.len());
+    for p in &report.written {
+        println!("  written {p}");
+    }
+    println!("Removed: {}", report.removed.len());
+    for p in &report.removed {
+        println!("  removed {p}");
+    }
+    println!("Undo with: parry undo");
+    Ok(())
+}
+
+fn cmd_try_discard(id: &str) -> Result<()> {
+    crate::core::trial::discard(&store_root(), id)?;
+    println!("Discarded {id}");
+    Ok(())
+}
+
+fn cmd_try_list() -> Result<()> {
+    let list = crate::core::trial::list(&store_root());
+    if list.is_empty() {
+        println!("No sandboxes.");
+        return Ok(());
+    }
+    for m in list {
+        println!(
+            "{}  {}  exit={}  {}  {}",
+            m.id,
+            m.created_at,
+            m.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            m.project_root,
+            truncate_command(&m.command, 60)
+        );
+    }
+    Ok(())
 }
 
 fn exit_code(status: &std::process::ExitStatus) -> i32 {

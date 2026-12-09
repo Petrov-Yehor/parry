@@ -1857,3 +1857,117 @@ fn gc_older_than_compacts_journal_and_keeps_checkpoints() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("bad --older-than"));
 }
+
+// ---------------------------------------------------------------------------
+// v0.5 B1: parry try (copy-on-write sandbox, macOS APFS)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn try_id(store: &Path) -> String {
+    let out = run_ok(au(store).args(["try", "list"]));
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn try_returns_exit_code_and_apply_moves_only_changes() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    fs::create_dir_all(proj.join("target")).unwrap();
+    fs::write(proj.join("target/out"), "bin").unwrap();
+    let readme_mtime = fs::metadata(proj.join("README.md"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let out = au(store.path())
+        .args(["try", "--project"])
+        .arg(&proj)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "echo fixed > src/main.rs; echo n > new.txt; echo T > target/out; exit 7",
+        ])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "exit code passes through");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("M src/main.rs") && err.contains("A new.txt"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "fn main() {}\n",
+        "project untouched before apply"
+    );
+
+    let id = try_id(store.path());
+    let ap = run_ok(
+        au(store.path())
+            .args(["try", "apply", &id, "--project"])
+            .arg(&proj),
+    );
+    let ap = String::from_utf8_lossy(&ap.stdout);
+    assert!(ap.contains("Written: 2"), "{ap}");
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "fixed\n"
+    );
+    assert_eq!(fs::read_to_string(proj.join("new.txt")).unwrap(), "n\n");
+    assert_eq!(
+        fs::read_to_string(proj.join("target/out")).unwrap(),
+        "bin",
+        "excluded dirs are not applied"
+    );
+    assert_eq!(
+        fs::metadata(proj.join("README.md"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        readme_mtime,
+        "unchanged file untouched"
+    );
+
+    // The pre-apply snapshot makes the apply undoable.
+    run_ok(au(store.path()).args(["undo", "--project"]).arg(&proj));
+    assert_eq!(
+        fs::read_to_string(proj.join("src/main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert!(!proj.join("new.txt").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn try_discard_removes_sandbox() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    let out = au(store.path())
+        .args(["try", "--project"])
+        .arg(&proj)
+        .args(["--", "true"])
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let id = try_id(store.path());
+    assert!(store.path().join("tries").join(&id).is_dir());
+    run_ok(au(store.path()).args(["try", "discard", &id]));
+    assert!(!store.path().join("tries").join(&id).exists());
+    let list = run_ok(au(store.path()).args(["try", "list"]));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("No sandboxes."));
+    let bad = au(store.path())
+        .args(["try", "discard", "../../etc"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}

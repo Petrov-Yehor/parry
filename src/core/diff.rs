@@ -101,6 +101,62 @@ pub fn diff(project: &Project, meta: &SnapshotMeta) -> Result<Vec<Change>> {
     Ok(out)
 }
 
+/// Compare two directory trees (e.g. a sandbox base and its working copy).
+///
+/// Top-level names excluded by `cfg` (see `is_excluded`: `.git`, `target`,
+/// `node_modules`, …) are ignored on BOTH sides. Everything else is walked
+/// like the current side of `diff` (symlinks not followed, special files not
+/// opened). Result semantics:
+/// - `Deleted`  = only in `old_root`
+/// - `Added`    = only in `new_root`
+/// - `Modified` = in both but `nodes_differ(old, new, old_root.join(key), new_root.join(key))`
+///
+/// Directories are reported only when empty on their side (same rule as
+/// `diff`). The result is sorted like `diff`.
+pub fn diff_dirs(old_root: &Path, new_root: &Path, cfg: &Config) -> Result<Vec<Change>> {
+    let old = build_side(old_root, cfg);
+    let new = build_side(new_root, cfg);
+
+    let mut out: Vec<Change> = Vec::new();
+
+    let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
+    keys.sort();
+    keys.dedup();
+
+    for key in keys {
+        match (old.get(key), new.get(key)) {
+            (Some(s), None) => {
+                if !matches!(s.kind, NodeKind::Dir) || is_empty_dir_on_side(s, key, &old) {
+                    out.push(Change {
+                        kind: ChangeKind::Deleted,
+                        path: key.clone(),
+                    });
+                }
+            }
+            (None, Some(c)) => {
+                if !matches!(c.kind, NodeKind::Dir) || is_empty_dir_on_side(c, key, &new) {
+                    out.push(Change {
+                        kind: ChangeKind::Added,
+                        path: key.clone(),
+                    });
+                }
+            }
+            (Some(s), Some(c)) => {
+                if nodes_differ(s, c, &old_root.join(key), &new_root.join(key)) {
+                    out.push(Change {
+                        kind: ChangeKind::Modified,
+                        path: key.clone(),
+                    });
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+
+    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.kind.cmp(&b.kind)));
+    Ok(out)
+}
+
 fn snap_path(project: &Project, meta: &SnapshotMeta, rel: &str) -> PathBuf {
     tree_dir(project, meta).join(rel)
 }
@@ -171,10 +227,16 @@ fn build_snapshot_side(project: &Project, meta: &SnapshotMeta) -> Result<BTreeMa
 }
 
 fn build_current_side(project: &Project, cfg: &Config) -> Result<BTreeMap<String, Node>> {
+    Ok(build_side(&project.root, cfg))
+}
+
+/// Build a `BTreeMap` of relative path -> `Node` for the tree rooted at
+/// `root`, skipping top-level names excluded by `cfg`.
+fn build_side(root: &Path, cfg: &Config) -> BTreeMap<String, Node> {
     let mut map = BTreeMap::new();
-    let rd = match fs::read_dir(&project.root) {
+    let rd = match fs::read_dir(root) {
         Ok(rd) => rd,
-        Err(_) => return Ok(map),
+        Err(_) => return map,
     };
     for entry in rd.flatten() {
         let name = match entry.file_name().into_string() {
@@ -184,10 +246,10 @@ fn build_current_side(project: &Project, cfg: &Config) -> Result<BTreeMap<String
         if is_excluded(&name, cfg) {
             continue;
         }
-        let top = project.root.join(&name);
+        let top = root.join(&name);
         walk_into(&top, &name, &mut map);
     }
-    Ok(map)
+    map
 }
 
 /// Walk `top` (which corresponds to relative path `rel_top`) and insert every
@@ -438,6 +500,60 @@ mod tests {
         let _listener = UnixListener::bind(project.root.join("s.sock")).unwrap();
         let meta = snap(&project, "bash");
         let changes = diff(&project, &meta).unwrap();
+        assert!(changes.is_empty(), "expected empty, got {:?}", changes);
+    }
+
+    #[test]
+    fn diff_dirs_reports_add_modify_delete() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        write(&old.path().join("a.txt"), b"1");
+        write(&old.path().join("b.txt"), b"x");
+        write(&old.path().join("src/c.txt"), b"c");
+        write(&new.path().join("a.txt"), b"2");
+        write(&new.path().join("src/c.txt"), b"c");
+        write(&new.path().join("d.txt"), b"new");
+
+        let cfg = Config::default();
+        let changes = diff_dirs(old.path(), new.path(), &cfg).unwrap();
+        let pairs: Vec<(ChangeKind, &str)> =
+            changes.iter().map(|c| (c.kind, c.path.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (ChangeKind::Modified, "a.txt"),
+                (ChangeKind::Deleted, "b.txt"),
+                (ChangeKind::Added, "d.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_dirs_ignores_excluded_and_git() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        write(&old.path().join("x.txt"), b"same");
+        write(&new.path().join("x.txt"), b"same");
+        write(&new.path().join(".git/HEAD"), b"ref: x");
+        write(&new.path().join("target/out.bin"), b"bin");
+        write(&new.path().join("node_modules/m/i.js"), b"1");
+
+        let cfg = Config::default();
+        let changes = diff_dirs(old.path(), new.path(), &cfg).unwrap();
+        assert!(changes.is_empty(), "expected empty, got {:?}", changes);
+    }
+
+    #[test]
+    fn diff_dirs_identical_is_empty() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        for root in [old.path(), new.path()] {
+            write(&root.join("a.txt"), b"hello");
+            write(&root.join("sub/b.txt"), b"world");
+        }
+
+        let cfg = Config::default();
+        let changes = diff_dirs(old.path(), new.path(), &cfg).unwrap();
         assert!(changes.is_empty(), "expected empty, got {:?}", changes);
     }
 }

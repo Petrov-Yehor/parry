@@ -13,3 +13,4 @@ pub mod skip;
 pub mod snapshot;
 pub mod store;
 pub mod tombstone;
+pub mod trial;
