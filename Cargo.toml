@@ -9,6 +9,7 @@ repository = "https://github.com/Petrov-Yehor/parry"
 readme = "README.md"
 keywords = ["ai-agents", "snapshot", "undo", "claude-code", "backup"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["docs/*", "site/*", "bench/*", "packaging/*", ".github/*", "SPEC.md", "README-START.md", "CLAUDE.md", "TASK.md", ".claude/*", "scripts/*"]
 
 [lib]
 name = "parry"
