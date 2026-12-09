@@ -60,6 +60,7 @@ impl Adapter for ClaudeAdapter {
             session_id,
             action,
             command,
+            name: None,
         })
     }
 }

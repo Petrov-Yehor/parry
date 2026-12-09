@@ -8,6 +8,7 @@ use crate::adapter;
 use crate::adapter::claude::{self, InstallOutcome};
 use crate::backend::select;
 use crate::core::alert;
+use crate::core::checkpoint;
 use crate::core::config::Config;
 use crate::core::diff::{diff, ChangeKind};
 use crate::core::gc;
@@ -72,6 +73,27 @@ pub enum Command {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Create a named checkpoint (or `list` / `rm <name>`)
+    #[command(args_conflicts_with_subcommands = true)]
+    Checkpoint {
+        #[command(subcommand)]
+        sub: Option<CheckpointCmd>,
+        /// Name: 1-40 characters from a-z 0-9 . _ -
+        name: Option<String>,
+        #[arg(short = 'm', long)]
+        message: Option<String>,
+        /// Overwrite an existing checkpoint with the same name
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Restore the whole project to a named checkpoint
+    Switch {
+        name: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// Install the agent hook
     Install {
         target: String,
@@ -102,6 +124,21 @@ pub enum Command {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum CheckpointCmd {
+    /// List checkpoints
+    List {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Delete a checkpoint
+    Rm {
+        name: String,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Hook { .. } => Ok(()),
@@ -117,6 +154,14 @@ pub fn run(cli: Cli) -> Result<()> {
         } => cmd_restore(snapshot_id, paths, project),
         Command::Undo { args, project } => cmd_undo(args, project),
         Command::Snapshot { message, project } => cmd_snapshot(message, project),
+        Command::Checkpoint {
+            sub,
+            name,
+            message,
+            force,
+            project,
+        } => cmd_checkpoint(sub, name, message, force, project),
+        Command::Switch { name, project } => cmd_switch(name, project),
         Command::Install {
             target,
             settings,
@@ -151,7 +196,7 @@ fn parse_back(input: &str) -> Option<usize> {
 }
 
 /// Resolve `latest`, `~N` (N-th snapshot back, `pre-restore` ones skipped),
-/// an exact ID, or a unique ID prefix (at least 4 characters).
+/// an exact ID, a checkpoint name, or a unique ID prefix (at least 4 characters).
 fn resolve_snapshot_id(project: &Project, input: &str) -> Result<String> {
     let existing = gc::list_existing(project);
     if input == "latest" {
@@ -178,6 +223,9 @@ fn resolve_snapshot_id(project: &Project, input: &str) -> Result<String> {
     let meta_path = project.snapshots_dir().join(input).join("meta.json");
     if meta_path.exists() {
         return Ok(input.to_string());
+    }
+    if let Some(m) = checkpoint::find(project, input) {
+        return Ok(m.id);
     }
     if input.chars().count() < MIN_PREFIX {
         bail!(
@@ -277,19 +325,24 @@ fn cmd_list(project: Option<PathBuf>, limit: usize) -> Result<()> {
         if !meta_path.exists() {
             continue;
         }
-        let (ms, n_entries) = read_meta(&project, &entry.snapshot_id)
-            .map(|m| (m.duration_ms, m.entries.len()))
-            .unwrap_or((0, 0));
+        let (ms, n_entries, name) = match read_meta(&project, &entry.snapshot_id) {
+            Ok(m) => (m.duration_ms, m.entries.len(), m.name),
+            Err(_) => (0, 0, None),
+        };
         let ms = if ms == 0 {
             "<1".to_string()
         } else {
             ms.to_string()
         };
+        let action = match name {
+            Some(n) => format!("checkpoint:{n}"),
+            None => entry.action.clone(),
+        };
         rows.push((
             entry.snapshot_id.clone(),
             entry.ts.clone(),
             entry.agent.clone(),
-            entry.action.clone(),
+            action,
             ms,
             n_entries,
             truncate_command(entry.command.as_deref().unwrap_or(""), 60),
@@ -391,6 +444,7 @@ fn cmd_snapshot(message: Option<String>, project: Option<PathBuf>) -> Result<()>
         session_id: None,
         action: "manual".to_string(),
         command: message,
+        name: None,
     };
     let meta = create_snapshot(&project, &ev)?;
     let backend = select(&project.root);
@@ -401,6 +455,99 @@ fn cmd_snapshot(message: Option<String>, project: Option<PathBuf>) -> Result<()>
         meta.duration_ms,
         backend.name()
     );
+    Ok(())
+}
+
+fn cmd_checkpoint(
+    sub: Option<CheckpointCmd>,
+    name: Option<String>,
+    message: Option<String>,
+    force: bool,
+    project: Option<PathBuf>,
+) -> Result<()> {
+    match sub {
+        Some(CheckpointCmd::List { project }) => {
+            let project = open_project(project)?;
+            let items = checkpoint::list(&project);
+            if items.is_empty() {
+                println!("No checkpoints.");
+                return Ok(());
+            }
+            let rows: Vec<(String, String, usize, String)> = items
+                .into_iter()
+                .map(|m| {
+                    let name = m.name.clone().unwrap_or_default();
+                    let note = truncate_command(m.command.as_deref().unwrap_or(""), 60);
+                    (name, m.created_at, m.entries.len(), note)
+                })
+                .collect();
+            let name_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(4).max(4);
+            let time_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(4).max(4);
+            let entries_w = rows
+                .iter()
+                .map(|r| r.2.to_string().len())
+                .max()
+                .unwrap_or(7)
+                .max(7);
+            println!(
+                "{:<name_w$}  {:<time_w$}  {:>entries_w$}  NOTE",
+                "NAME",
+                "TIME",
+                "ENTRIES",
+                name_w = name_w,
+                time_w = time_w,
+                entries_w = entries_w,
+            );
+            for (name, time, entries, note) in rows {
+                println!(
+                    "{:<name_w$}  {:<time_w$}  {:>entries_w$}  {}",
+                    name,
+                    time,
+                    entries,
+                    note,
+                    name_w = name_w,
+                    time_w = time_w,
+                    entries_w = entries_w,
+                );
+            }
+            Ok(())
+        }
+        Some(CheckpointCmd::Rm { name, project }) => {
+            let project = open_project(project)?;
+            checkpoint::remove(&project, &name)?;
+            println!("Removed checkpoint {name}");
+            Ok(())
+        }
+        None => {
+            let name = match name {
+                Some(n) => n,
+                None => bail!(
+                    "missing checkpoint name (usage: parry checkpoint <NAME> [-m NOTE] | list | rm <NAME>)"
+                ),
+            };
+            let project = open_project(project)?;
+            let meta = checkpoint::create(&project, &name, message, force)?;
+            println!(
+                "Checkpoint {name} saved: snapshot {} ({} entries, {} ms)",
+                meta.id,
+                meta.entries.len(),
+                meta.duration_ms
+            );
+            Ok(())
+        }
+    }
+}
+
+fn cmd_switch(name: String, project: Option<PathBuf>) -> Result<()> {
+    let project = open_project(project)?;
+    let r = checkpoint::switch(&project, &name)?;
+    if let Some(auto) = &r.auto_saved {
+        println!("Current state was not in any checkpoint; saved it as checkpoint {auto}");
+    }
+    println!("Switched to checkpoint {name} (snapshot {})", r.target_id);
+    println!("Pre-restore snapshot: {}", r.restore.pre_restore_id);
+    println!("Restored: {} entries", r.restore.restored.len());
+    println!("Removed: {} entries", r.restore.removed.len());
     Ok(())
 }
 
@@ -657,6 +804,7 @@ mod tests {
                 session_id: None,
                 action: "test".to_string(),
                 command: None,
+                name: None,
             };
             create_snapshot_with(&project, &ev, &ReflinkBackend, &Default::default()).unwrap();
         }

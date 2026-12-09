@@ -240,6 +240,7 @@ mod tests {
             session_id: None,
             action: "bash".into(),
             command: None,
+            name: None,
         };
         let meta =
             create_snapshot_with(&project, &ev, &ReflinkBackend, &Default::default()).unwrap();

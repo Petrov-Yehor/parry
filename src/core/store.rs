@@ -497,6 +497,7 @@ mod tests {
             session_id: Some("sess_1".to_string()),
             action: "bash".to_string(),
             command: Some("ls".to_string()),
+            name: None,
         };
         let e2 = JournalEntry {
             v: FORMAT_VERSION,
@@ -507,6 +508,7 @@ mod tests {
             session_id: None,
             action: "bash".to_string(),
             command: Some("rm -rf src".to_string()),
+            name: Some("before-rm".to_string()),
         };
 
         journal::append(&p, &e1).unwrap();

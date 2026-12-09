@@ -73,6 +73,7 @@ pub fn restore_with(
         session_id: None,
         action: "pre-restore".to_string(),
         command: Some(format!("parry restore {snapshot_id}")),
+        name: None,
     };
     let pre_meta = create_snapshot_with(project, &pre_event, backend, &SnapshotOptions::default())
         .map_err(|e| {
@@ -462,6 +463,7 @@ mod tests {
             session_id: None,
             action: "bash".into(),
             command: Some("test".into()),
+            name: None,
         };
         create_snapshot_with(project, &ev, backend, &SnapshotOptions::default())
             .unwrap()
@@ -685,6 +687,7 @@ mod tests {
             session_id: None,
             action: "bash".into(),
             command: Some("test".into()),
+            name: None,
         };
         let opts = SnapshotOptions {
             force_exdev: true,

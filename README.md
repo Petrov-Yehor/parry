@@ -74,10 +74,13 @@ parry doctor                 # version, backend, hook status
 | `parry diff <id>` | added / modified / deleted files compared to a snapshot |
 | `parry restore <id> [paths…]` | same as undo, for a specific snapshot |
 | `parry snapshot -m "note"` | manual snapshot (before running a script, aider, …) |
+| `parry checkpoint <name> [-m "note"] [--force]` | named snapshot that `gc` never deletes; names use `a-z 0-9 . _ -`, up to 40 characters |
+| `parry checkpoint list` / `parry checkpoint rm <name>` | list / delete checkpoints |
+| `parry switch <name>` | restore the whole project to a checkpoint; if the current state is not in any checkpoint, it is first saved as `auto-<time>` |
 | `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
 
-An `<id>` can be a unique prefix (4+ characters), `latest`, or `~N`. Every restore first takes a `pre-restore` snapshot of the current state, so an undo can itself be undone; if that snapshot fails, nothing is changed.
+An `<id>` can be a unique prefix (4+ characters), `latest`, `~N`, or a checkpoint name. Checkpoints count as ordinary history for `undo` / `~N`. Every restore first takes a `pre-restore` snapshot of the current state, so an undo can itself be undone; if that snapshot fails, nothing is changed.
 
 ## How it works
 
@@ -107,6 +110,7 @@ One machine, one project shape, not a benchmark. Results on other filesystems an
 - SQLite: on macOS/APFS, a snapshot taken while a single process was writing to a WAL-mode database (`dev.sqlite` + `-wal` + `-shm`) restored to a database that passed `PRAGMA integrity_check` in 50 of 50 runs (`tests/sqlite_wal.rs`). Not tested: Linux/reflink copies, multiple writers. Stop the app that holds the database before restoring it.
 - Snapshots are stored **locally and include your `.env` files**. Do not sync or back up the store folder to the cloud, and do not share it.
 - The post-command warning compares existence, size and mtime only (no hashing, to stay under 300 ms). A file rewritten with identical bytes still counts as changed; a change that restores the old mtime is not seen. The snapshot itself is still there.
+- Checkpoints are not git branches: `.git` and excluded folders (`node_modules`, `target`, `.venv`, …) are **not** switched by `parry switch`. After switching you may need to reinstall dependencies or rebuild.
 - A project root of `$HOME`, `/`, `/tmp`, `/var`, `/Users`, `/Volumes` or a bare volume is refused (no snapshot).
 
 ## Alternatives

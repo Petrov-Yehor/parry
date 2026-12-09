@@ -104,6 +104,7 @@ pub fn create_snapshot_with(
         entries,
         skipped,
         duration_ms,
+        name: ev.name.clone(),
     };
 
     // Write meta.json atomically.
@@ -129,6 +130,7 @@ pub fn create_snapshot_with(
         session_id: ev.session_id.clone(),
         action: ev.action.clone(),
         command: ev.command.clone(),
+        name: ev.name.clone(),
     };
     if let Err(e) = journal::append(project, &je) {
         let _ = fs::remove_dir_all(&snap_dir);
@@ -329,6 +331,7 @@ mod tests {
             session_id: Some("sess_abc".to_string()),
             action: "bash".to_string(),
             command: Some("rm -rf src".to_string()),
+            name: None,
         }
     }
 

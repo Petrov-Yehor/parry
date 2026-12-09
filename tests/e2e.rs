@@ -515,6 +515,7 @@ fn exdev_branch() {
         session_id: None,
         action: "test".to_string(),
         command: None,
+        name: None,
     };
     let opts = SnapshotOptions {
         force_exdev: true,
@@ -991,4 +992,182 @@ fn post_hook_alerts_for_post_tool_use_failure_payload() {
     assert_eq!(out.status.code(), Some(0));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
     assert!(v["systemMessage"].as_str().unwrap().contains(".env"));
+}
+
+// ---------------------------------------------------------------------------
+// v0.3: checkpoints and switch
+// ---------------------------------------------------------------------------
+
+fn parry_ok(store: &Path, proj: &Path, args: &[&str]) -> String {
+    let out = run_ok(au(store).args(args).arg("--project").arg(proj));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn parry_err(store: &Path, proj: &Path, args: &[&str]) -> String {
+    let out = au(store)
+        .args(args)
+        .arg("--project")
+        .arg(proj)
+        .output()
+        .expect("spawn");
+    assert!(
+        !out.status.success(),
+        "expected failure for {:?}, got success; stdout={}",
+        args,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// True if `checkpoint list` output has a row whose NAME column is `name`.
+fn has_checkpoint(list: &str, name: &str) -> bool {
+    list.lines()
+        .skip(1)
+        .any(|l| l.split_whitespace().next() == Some(name))
+}
+
+#[test]
+fn checkpoint_switch_roundtrip() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    parry_ok(store.path(), &root, &["checkpoint", "a", "-m", "first"]);
+    let exp_td = TempDir::new().unwrap();
+    let expected_a = exp_td.path().join("a");
+    copy_dir(&root, &expected_a);
+
+    fs::write(root.join("src/main.rs"), "fn main() { changed }\n").unwrap();
+    fs::remove_file(root.join("README.md")).unwrap();
+    fs::write(root.join(".env"), "SECRET=2\n").unwrap();
+    fs::write(root.join("extra.txt"), "extra\n").unwrap();
+
+    parry_ok(store.path(), &root, &["checkpoint", "b"]);
+    let expected_b = exp_td.path().join("b");
+    copy_dir(&root, &expected_b);
+
+    // Disk equals b, so switching to a must not auto-save.
+    let out = parry_ok(store.path(), &root, &["switch", "a"]);
+    assert!(
+        !out.contains("saved it as checkpoint"),
+        "switch to a should not auto-save, got: {out}"
+    );
+    assert_same_tree(&root, &expected_a);
+
+    parry_ok(store.path(), &root, &["switch", "b"]);
+    assert_same_tree(&root, &expected_b);
+
+    // Dirty state: switch to a must auto-save first.
+    fs::write(root.join("junk.txt"), "junk\n").unwrap();
+    let out = parry_ok(store.path(), &root, &["switch", "a"]);
+    assert!(
+        out.contains("saved it as checkpoint auto-"),
+        "switch from dirty state should auto-save, got: {out}"
+    );
+    assert_same_tree(&root, &expected_a);
+
+    let list = parry_ok(store.path(), &root, &["checkpoint", "list"]);
+    assert!(has_checkpoint(&list, "a"), "list should contain a: {list}");
+    assert!(has_checkpoint(&list, "b"), "list should contain b: {list}");
+    assert!(
+        list.lines().skip(1).any(|l| l.starts_with("auto-")),
+        "list should contain auto- checkpoint: {list}"
+    );
+    assert!(list.contains("first"), "list should contain note: {list}");
+
+    let diff = parry_ok(store.path(), &root, &["diff", "a"]);
+    assert!(
+        diff.contains("No changes."),
+        "diff a should show no changes, got: {diff}"
+    );
+}
+
+#[test]
+fn checkpoint_name_errors() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    let err = parry_err(store.path(), &root, &["checkpoint", "Bad Name"]);
+    assert!(
+        err.contains("invalid checkpoint name"),
+        "expected invalid name error, got: {err}"
+    );
+
+    parry_ok(store.path(), &root, &["checkpoint", "a"]);
+    let err = parry_err(store.path(), &root, &["checkpoint", "a"]);
+    assert!(
+        err.contains("already exists"),
+        "expected already-exists error, got: {err}"
+    );
+
+    parry_ok(store.path(), &root, &["checkpoint", "a", "--force"]);
+
+    let err = parry_err(store.path(), &root, &["switch", "nope"]);
+    assert!(
+        err.contains("no checkpoint named"),
+        "expected no-checkpoint error, got: {err}"
+    );
+
+    parry_ok(store.path(), &root, &["checkpoint", "rm", "a"]);
+    let list = parry_ok(store.path(), &root, &["checkpoint", "list"]);
+    assert!(
+        list.contains("No checkpoints."),
+        "list should be empty, got: {list}"
+    );
+}
+
+#[test]
+fn gc_keeps_checkpoints_after_300_snapshots() {
+    use parry::core::model::Event;
+    use parry::core::snapshot::create_snapshot;
+    use parry::core::store::Project;
+
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    parry_ok(store.path(), &root, &["checkpoint", "a"]);
+    parry_ok(store.path(), &root, &["checkpoint", "b"]);
+
+    let project = Project::open_in(store.path(), &root).expect("open project");
+    let ev = Event {
+        cwd: root.clone(),
+        agent: "test".to_string(),
+        session_id: None,
+        action: "bash".to_string(),
+        command: None,
+        name: None,
+    };
+    for _ in 0..300 {
+        create_snapshot(&project, &ev).expect("snapshot");
+    }
+
+    run_ok(
+        au(store.path())
+            .arg("gc")
+            .arg("--keep")
+            .arg("200")
+            .arg("--max-age")
+            .arg("24")
+            .arg("--project")
+            .arg(&root),
+    );
+
+    let list = parry_ok(store.path(), &root, &["checkpoint", "list"]);
+    assert!(
+        has_checkpoint(&list, "a"),
+        "checkpoint a must survive gc: {list}"
+    );
+    assert!(
+        has_checkpoint(&list, "b"),
+        "checkpoint b must survive gc: {list}"
+    );
+    let unnamed = parry::core::gc::list_existing(&project)
+        .into_iter()
+        .filter(|m| m.name.is_none())
+        .count();
+    assert_eq!(unnamed, 200, "gc must trim ordinary snapshots to --keep");
+
+    parry_ok(store.path(), &root, &["switch", "a"]);
 }

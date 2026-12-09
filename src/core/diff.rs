@@ -273,6 +273,7 @@ mod tests {
             session_id: None,
             action: action.to_string(),
             command: None,
+            name: None,
         };
         create_snapshot_with(project, &ev, &ReflinkBackend, &Default::default()).unwrap()
     }

@@ -26,6 +26,8 @@ pub struct Event {
     pub session_id: Option<String>,
     pub action: String,
     pub command: Option<String>,
+    /// Checkpoint name (`action: "checkpoint"` only).
+    pub name: Option<String>,
 }
 
 /// Contents of `project.json`.
@@ -53,6 +55,9 @@ pub struct SnapshotMeta {
     pub entries: Vec<String>,
     pub skipped: Vec<String>,
     pub duration_ms: u64,
+    /// Checkpoint name (v0.3, optional; absent in older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A single line in `journal.jsonl`.
@@ -66,6 +71,9 @@ pub struct JournalEntry {
     pub session_id: Option<String>,
     pub action: String,
     pub command: Option<String>,
+    /// Checkpoint name (v0.3, optional; absent in older lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[cfg(test)]
@@ -119,6 +127,12 @@ mod tests {
         let reserialized = serde_json::to_string(&entry).expect("serialize");
         let reparsed: JournalEntry = serde_json::from_str(&reserialized).expect("reparse");
         assert_eq!(entry, reparsed);
+        assert!(entry.name.is_none());
+        // Optional field is omitted when absent, written when present.
+        assert!(!reserialized.contains("\"name\""));
+        let named = r#"{"v":1,"ts":"t","project_id":"p","snapshot_id":"s","agent":"manual","session_id":null,"action":"checkpoint","command":null,"name":"a"}"#;
+        let named: JournalEntry = serde_json::from_str(named).expect("parse named");
+        assert_eq!(named.name.as_deref(), Some("a"));
     }
 
     #[test]

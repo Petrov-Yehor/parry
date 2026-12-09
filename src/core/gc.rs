@@ -126,9 +126,13 @@ pub fn gc(project: &Project, keep: usize, max_age_hours: u64) -> Result<GcReport
         std::time::Duration::from_secs(max_age_hours.saturating_mul(3600)),
     );
 
-    // (3) Retention.
-    let mut report = GcReport::default();
-    for (index, meta) in snapshots.iter().enumerate() {
+    // (3) Retention. Named checkpoints are never deleted and are not counted
+    // toward MIN_KEEP / keep; they are simply reported as kept.
+    let mut report = GcReport {
+        kept: snapshots.iter().filter(|m| m.name.is_some()).count(),
+        ..Default::default()
+    };
+    for (index, meta) in snapshots.iter().filter(|m| m.name.is_none()).enumerate() {
         let epoch = parse_epoch_ms(&meta.id).unwrap_or(0);
         let age_ms = now.saturating_sub(epoch);
 
@@ -175,6 +179,7 @@ mod tests {
             session_id: None,
             action: "manual".to_string(),
             command: Some(msg.to_string()),
+            name: None,
         };
         let backend = ReflinkBackend;
         create_snapshot_with(project, &ev, &backend, &SnapshotOptions::default()).unwrap()
@@ -262,6 +267,7 @@ mod tests {
             session_id: None,
             action: "manual".to_string(),
             command: Some("ext".to_string()),
+            name: None,
         };
         let backend = ReflinkBackend;
         let meta = create_snapshot_with(&project, &ev, &backend, &opts).unwrap();
@@ -309,6 +315,45 @@ mod tests {
         assert!(report.skipped_locked);
         assert_eq!(report.removed, 0);
         assert_eq!(list_existing(&project).len(), 3);
+    }
+
+    #[test]
+    fn gc_never_removes_named_checkpoints() {
+        let (_s, _r, project) = make_project();
+        // Create a named checkpoint snapshot.
+        let ev = Event {
+            cwd: project.root.clone(),
+            agent: "manual".to_string(),
+            session_id: None,
+            action: "checkpoint".to_string(),
+            command: None,
+            name: Some("a".to_string()),
+        };
+        let cp = create_snapshot_with(&project, &ev, &ReflinkBackend, &SnapshotOptions::default())
+            .unwrap();
+        let cp_dir = project.snapshots_dir().join(&cp.id);
+        assert!(cp_dir.join("meta.json").is_file());
+
+        // Create 30 normal snapshots.
+        for i in 0..30 {
+            snap(&project, &format!("s{i}"));
+        }
+
+        let report = gc(&project, 10, 24).unwrap();
+        assert!(!report.skipped_locked);
+
+        // The named checkpoint survives.
+        assert!(
+            cp_dir.join("meta.json").is_file(),
+            "named checkpoint must not be removed"
+        );
+
+        // Exactly 10 unnamed snapshots remain.
+        let unnamed = list_existing(&project)
+            .into_iter()
+            .filter(|m| m.name.is_none())
+            .count();
+        assert_eq!(unnamed, 10);
     }
 
     fn copy_dir_recursive(src: &Path, dst: &Path) {

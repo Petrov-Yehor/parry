@@ -213,3 +213,12 @@
 - **Post-хук (`parry hook --agent claude-code --event post`):** Pre-хук после снимка пишет `<project>/pending/<tool_use_id>` = `snapshot_id` (id допускает только `[A-Za-z0-9_-]`, ≤128; gc удаляет старые). Post читает `tool_use_id` из stdin, находит снимок, за ≤300 мс (`PARRY_ALERT_BUDGET_MS` — только для тестов) сравнивает его с диском по существованию, размеру и mtime (v0.2.1; Reflink-бэкенд явно копирует mtime, `clonefile` сохраняет сам) и при тревоге печатает `{"systemMessage":"⚠️ Parry: …"}`. Тревога: удалён, обнулён или перезаписан `.env*`/`*.db`/`*.sqlite*`/`*.pem`/`*.key`, либо удалено+изменено ≥ `alert_threshold` (10) файлов. Нет связи, превышен лимит, ошибка — пустой stdout; всегда exit 0. Источники формата — `docs/research.md`.
 - `parry install claude-code` ставит три хука (matcher `Bash`: PreToolUse, PostToolUse и PostToolUseFailure; два последних вызывают `--event post`) идемпотентно; `uninstall` убирает все (и старые формы `au hook …`).
 - **`/parry`:** `parry install` пишет `<каталог settings.json>/commands/parry.md` (по умолчанию `~/.claude/commands/parry.md`) с маркером `parry-managed`; чужой файл бэкапится в `parry.md.parry.bak`, `uninstall` удаляет только свой. Команда выводит `parry list --limit 5` и требует подтверждения пользователя перед `parry undo`.
+
+## 14. Parry v0.3
+### 14.1. Чекпоинты (`checkpoint` / `switch`)
+- `parry checkpoint <имя> [-m заметка] [--force]` — снимок `agent: "manual"`, `action: "checkpoint"`, необязательное поле `name` в `meta.json` и строке журнала (формат остаётся `1`), заметка — в `command`. Имя `[a-z0-9._-]{1,40}`, кроме `list`/`rm`/`help`; уникально в проекте (авторитетно — `meta.json`). `--force`: сначала создаётся новый снимок, потом удаляется старый с тем же именем.
+- `parry checkpoint list`, `parry checkpoint rm <имя>` (удаляет снимок под lock).
+- `parry switch <имя>`: если диск не совпадает (пустой `diff`) ни с одним чекпоинтом — сначала чекпоинт `auto-YYYYMMDD-HHMMSS` (локальное время, при коллизии `-2`…), затем обычный полный `restore` (pre-restore, lock, `.git` и исключения не трогаются). Lock не держится между этими шагами (flock в одном процессе дал бы deadlock).
+- `gc` никогда не удаляет снимки с `name` и не считает их в `keep`/минимум 5.
+- **Решение:** `parry undo` и `~N` чекпоинты **не** пропускают — это обычная точка истории; пропускаются только `pre-restore`.
+- Имя чекпоинта принимается везде, где принимается ID (порядок: `latest`, `~N`, точный ID, имя чекпоинта, префикс ID).
