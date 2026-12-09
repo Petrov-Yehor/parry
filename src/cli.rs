@@ -8,6 +8,7 @@ use crate::adapter;
 use crate::adapter::claude::{self, InstallOutcome};
 use crate::backend::select;
 use crate::core::alert;
+use crate::core::brief;
 use crate::core::checkpoint;
 use crate::core::config::Config;
 use crate::core::diff::{diff, ChangeKind};
@@ -114,6 +115,20 @@ pub enum Command {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Short hand-over text for another model: recent agent commands, changed files, rollbacks
+    Brief {
+        /// Start of the period: `~N` (N-th snapshot back)
+        #[arg(long, conflicts_with = "minutes")]
+        since: Option<String>,
+        /// Start of the period: M minutes ago (default 30)
+        #[arg(long)]
+        minutes: Option<u64>,
+        /// Machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// Install the agent hook
     Install {
         target: String,
@@ -201,6 +216,12 @@ pub fn run(cli: Cli) -> Result<()> {
             project,
         } => cmd_switch(name, reason, project),
         Command::Tombstones { sub, project } => cmd_tombstones(sub, project),
+        Command::Brief {
+            since,
+            minutes,
+            json,
+            project,
+        } => cmd_brief(since, minutes, json, project),
         Command::Install {
             target,
             settings,
@@ -648,6 +669,40 @@ fn cmd_switch(name: String, reason: Option<String>, project: Option<PathBuf>) ->
     println!("Pre-restore snapshot: {}", r.restore.pre_restore_id);
     println!("Restored: {} entries", r.restore.restored.len());
     println!("Removed: {} entries", r.restore.removed.len());
+    Ok(())
+}
+
+fn cmd_brief(
+    since: Option<String>,
+    minutes: Option<u64>,
+    json: bool,
+    project: Option<PathBuf>,
+) -> Result<()> {
+    let project = open_project(project)?;
+    let (start, base) = match since {
+        Some(spec) => {
+            if !spec.starts_with('~') {
+                bail!("--since expects ~N (N-th snapshot back)");
+            }
+            let id = resolve_snapshot_id(&project, &spec)?;
+            let meta = read_meta(&project, &id)?;
+            let start = chrono::DateTime::parse_from_rfc3339(&meta.created_at)
+                .map(|t| t.with_timezone(&chrono::Utc))
+                .with_context(|| format!("bad created_at in snapshot {id}"))?;
+            (start, Some(meta))
+        }
+        None => {
+            let m = minutes.unwrap_or(30).min(10_000_000) as i64;
+            let start = chrono::Utc::now() - chrono::Duration::minutes(m);
+            (start, brief::base_for(&project, start))
+        }
+    };
+    let b = brief::build(&project, start, base.as_ref());
+    if json {
+        println!("{}", brief::render_json(&b));
+    } else {
+        println!("{}", brief::render_text(&b));
+    }
     Ok(())
 }
 

@@ -82,6 +82,7 @@ parry doctor                 # version, backend, hook status
 | `parry checkpoint <name> [-m "note"] [--force]` | named snapshot that `gc` never deletes; names use `a-z 0-9 . _ -`, up to 40 characters |
 | `parry checkpoint list` / `parry checkpoint rm <name>` | list / delete checkpoints |
 | `parry switch <name>` | restore the whole project to a checkpoint; if the current state is not in any checkpoint, it is first saved as `auto-<time>` |
+| `parry brief [--minutes M \| --since ~N] [--json]` | short hand-over text for another model (default: last 30 minutes): agent commands, changed files, rollbacks; at most 1,500 characters, secrets masked as above, no LLM involved |
 | `parry tombstones` / `parry tombstones clear` | rollbacks remembered for the agent / forget them |
 | `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
@@ -130,7 +131,20 @@ Different tools solve overlapping problems; this is not a ranking.
 
 ## Roadmap (plans, not promises)
 
-Adapters for other agents (Cursor, Gemini CLI, Codex), a terminal UI, an MCP server.
+Adapters for other agents (Cursor, Gemini CLI, Codex), `parry wrap -- <command>`, a terminal UI, an MCP server.
+
+## Changelog
+
+### 0.3.0
+- `parry checkpoint <name>` / `checkpoint list` / `checkpoint rm` and `parry switch <name>`: named snapshots that `gc` never deletes.
+- Negative memory: after `undo` / `restore` / `switch` the agent is told once, in its next turn, what was rolled back (`UserPromptSubmit` hook); `-r "reason"`; `parry tombstones`.
+- `parry brief`: deterministic hand-over summary for another model.
+- `parry install claude-code` now adds a fourth hook (`UserPromptSubmit`); run it again after upgrading.
+- Storage format is still version 1; new fields and files are optional.
+
+### 0.2.1
+- The post-command warning compares size **and** mtime, so a same-size overwrite of `.env` is flagged; reflink/copy snapshots keep the original mtime.
+- Homebrew formula uses the prebuilt release archives; the crate package no longer ships docs/bench files.
 
 ## Development
 

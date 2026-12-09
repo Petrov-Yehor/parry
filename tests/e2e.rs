@@ -1381,3 +1381,52 @@ fn tombstone_masks_secrets_and_clear() {
         "tombstones should be empty after clear, got: {after}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// v0.3: parry brief
+// ---------------------------------------------------------------------------
+
+#[test]
+fn brief_text_and_json() {
+    let store = TempDir::new().unwrap();
+    let td = make_project();
+    let root = td.path().canonicalize().unwrap();
+    hook(
+        store.path(),
+        &root,
+        "export API_KEY=sk-live-9 && rm -rf src",
+    );
+    fs::remove_dir_all(root.join("src")).unwrap();
+
+    let brief = |extra: &[&str]| {
+        au(store.path())
+            .arg("brief")
+            .args(extra)
+            .arg("--project")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+
+    let out = brief(&[]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("Parry brief: project"), "{text}");
+    assert!(text.contains("export API_KEY=*** && rm -rf src"), "{text}");
+    assert!(text.contains("D src/main.rs"), "{text}");
+    assert!(!text.contains("sk-live-9"), "{text}");
+    assert!(text.trim_end().chars().count() <= 1500);
+
+    let out = brief(&["--json"]);
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["deleted_total"].as_u64().unwrap() >= 1, "{v}");
+    assert!(v["commands"][0].as_str().unwrap().contains("API_KEY=***"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("sk-live-9"));
+
+    let out = brief(&["--since", "~1"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("D src/main.rs"));
+
+    assert!(!brief(&["--since", "abc"]).status.success());
+}
