@@ -233,3 +233,14 @@
 ### 14.3. `parry brief`
 - `parry brief [--since ~N | --minutes M] [--json]`, по умолчанию 30 минут. Начало периода: время N-го снимка назад (он же база для diff) или «сейчас − M минут» (база — самый ранний снимок периода; нет снимков — файлы не сравниваются).
 - Содержимое: проект (только имя папки), команды агента периода (без pre-restore/checkpoint/manual; последние 10, каждая ≤ 120 символов, маскировка как в 14.2), откаты из tombstones периода (последние 5) **перед** списком файлов (чтобы не потеряться при обрезке), затем `diff` базы с диском: D/M/A до 20 путей каждого вида + «… and N more». Текст ≤ 1 500 символов (обрезка с `…(truncated)`), детерминированно, без LLM. `--json` — те же данные структурой `Brief`.
+
+## 15. Parry v0.4
+### 15.1. Адаптеры других агентов (сверено с docs 09.12.2026, источники в docs/research.md)
+- Трейт `Adapter { name, parse_event, pre_hook_stdout }`: `pre_hook_stdout` — что pre-хук печатает **всегда** (и при ошибке), для агентов, требующих JSON-ответ.
+- **Cursor** (`src/adapter/cursor.rs`): `~/.cursor/hooks.json` `{"version":1,"hooks":{"beforeShellExecution":[{"command":"<bin> hook --agent cursor"}]}}`. Вход: `command`, `cwd` (иначе первый `workspace_roots`), `conversation_id` → session_id. Невалидный JSON у Cursor блокирует команду → печатаем `{"permission":"allow"}` всегда.
+- **Gemini CLI** (`gemini.rs`): `~/.gemini/settings.json`, `hooks.BeforeTool` группа `matcher: "run_shell_command"`, запись `{"name":"parry","type":"command","command":…,"timeout":10000}`. Вход: `cwd`, `session_id`, `tool_input.command`. Печатаем `{}` всегда (stdout парсится как JSON; пустой не описан).
+- **Codex CLI** (`codex.rs`): `$CODEX_HOME/hooks.json` (по умолчанию `~/.codex/hooks.json`), `hooks.PreToolUse` группа `matcher: "Bash"`. Вход как у Claude (`tool_input.command`). Пустой stdout. Пользовательские хуки Codex требуют доверия через `/hooks`.
+- install/uninstall для всех: идемпотентно, бэкап `*.parry.bak`, чужие ключи и хуки не трогаются; маркер `hook --agent <имя>`.
+- Пост-тревога и негативная память — пока только Claude Code.
+### 15.2. `parry wrap -- <команда…>`
+- Снимок (`agent: "wrap:<basename программы>"`, `action: "bash"`, `command`: аргументы через пробел) → запуск с унаследованными stdin/stdout/stderr в текущем каталоге → `alert::quick_check` + `warning` в stderr. Ошибка снимка не мешает запуску (сообщение в stderr). Код выхода — код команды (128+сигнал).

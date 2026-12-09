@@ -73,6 +73,11 @@ pub fn default_settings_path() -> PathBuf {
 }
 
 pub fn hook_command(bin: &Path) -> String {
+    format!("{} {}", quote_bin(bin), HOOK_MARKER)
+}
+
+/// The binary path, double-quoted if it contains whitespace or quotes.
+pub(crate) fn quote_bin(bin: &Path) -> String {
     let raw = bin.to_string_lossy();
     let needs_quoting = raw
         .chars()
@@ -83,7 +88,7 @@ pub fn hook_command(bin: &Path) -> String {
     } else {
         raw.into_owned()
     };
-    format!("{} {}", bin_str, HOOK_MARKER)
+    bin_str
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,7 +110,7 @@ fn backup_path(settings: &Path) -> PathBuf {
     }
 }
 
-fn read_settings(settings: &Path) -> Result<Option<(Value, Vec<u8>)>> {
+pub(crate) fn read_settings(settings: &Path) -> Result<Option<(Value, Vec<u8>)>> {
     match fs::read(settings) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)
@@ -123,7 +128,7 @@ fn read_settings(settings: &Path) -> Result<Option<(Value, Vec<u8>)>> {
     }
 }
 
-fn write_settings(settings: &Path, value: &Value) -> Result<()> {
+pub(crate) fn write_settings(settings: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = settings.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -138,7 +143,7 @@ fn write_settings(settings: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn backup_if_exists(settings: &Path, original: &[u8]) -> Result<()> {
+pub(crate) fn backup_if_exists(settings: &Path, original: &[u8]) -> Result<()> {
     let bak = backup_path(settings);
     if let Some(parent) = bak.parent() {
         if !parent.as_os_str().is_empty() {

@@ -65,6 +65,15 @@ parry install claude-code    # hooks (PreToolUse, PostToolUse, PostToolUseFailur
 parry doctor                 # version, backend, hook status
 ```
 
+Other agents (pre-command snapshot only; no warning, no negative memory yet):
+
+```sh
+parry install cursor    # ~/.cursor/hooks.json, beforeShellExecution (always answers {"permission":"allow"})
+parry install gemini    # ~/.gemini/settings.json, BeforeTool on run_shell_command
+parry install codex     # ~/.codex/hooks.json, PreToolUse on Bash; then trust it with /hooks in Codex
+parry wrap -- aider     # anything else: snapshot, run the command, warn on stderr afterwards
+```
+
 `install` edits `~/.claude/settings.json` (a backup is saved as `settings.json.parry.bak`, other settings and hooks are left alone; running it twice does not duplicate anything). After upgrading Parry, run it again to add new hooks.
 
 ## Commands
@@ -84,6 +93,8 @@ parry doctor                 # version, backend, hook status
 | `parry switch <name>` | restore the whole project to a checkpoint; if the current state is not in any checkpoint, it is first saved as `auto-<time>` |
 | `parry brief [--minutes M \| --since ~N] [--json]` | short hand-over text for another model (default: last 30 minutes): agent commands, changed files, rollbacks; at most 1,500 characters, secrets masked as above, no LLM involved |
 | `parry tombstones` / `parry tombstones clear` | rollbacks remembered for the agent / forget them |
+| `parry wrap -- <command…>` | snapshot, run the command with the same stdin/stdout and exit code, then print the warning to stderr if it did damage |
+| `parry install cursor\|gemini\|codex` / `uninstall …` | hooks for other agents (see Install) |
 | `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
 
@@ -113,7 +124,8 @@ One machine, one project shape, not a benchmark. Results on other filesystems an
 - Only the **project folder** is covered. `rm -rf ~/Desktop`, changes outside the project root, and anything in a parent directory are not protected.
 - Side effects outside the disk are not undone: `git push --force`, `DROP TABLE` on a remote database, API calls.
 - Exclusions apply at the top level only, so nested `packages/*/node_modules` in a monorepo are snapshotted (fast on APFS, may be slow or hit the limits on other filesystems).
-- Claude Code only in this version. The slash command `/parry` was written from the docs and has not been confirmed in every Claude Code version; if it does not appear, the CLI works the same.
+- Cursor, Gemini CLI and Codex hooks follow their official docs (checked 2026-12-09) but have **not been tested in the real tools** yet; please report problems. Codex runs a new user hook only after you trust it with `/hooks`. Gemini CLI was replaced by Antigravity CLI for unpaid users in June 2026. For these agents Parry takes snapshots but does not show the post-command warning or tell the agent about rollbacks. `parry wrap` does not change directory: run it from the project.
+- The `/parry` slash command is for Claude Code only. The slash command `/parry` was written from the docs and has not been confirmed in every Claude Code version; if it does not appear, the CLI works the same.
 - SQLite: on macOS/APFS, a snapshot taken while a single process was writing to a WAL-mode database (`dev.sqlite` + `-wal` + `-shm`) restored to a database that passed `PRAGMA integrity_check` in 50 of 50 runs (`tests/sqlite_wal.rs`). Not tested: Linux/reflink copies, multiple writers. Stop the app that holds the database before restoring it.
 - Snapshots are stored **locally and include your `.env` files**. Do not sync or back up the store folder to the cloud, and do not share it.
 - The post-command warning compares existence, size and mtime only (no hashing, to stay under 300 ms). A file rewritten with identical bytes still counts as changed; a change that restores the old mtime is not seen. The snapshot itself is still there.
@@ -131,7 +143,7 @@ Different tools solve overlapping problems; this is not a ranking.
 
 ## Roadmap (plans, not promises)
 
-Adapters for other agents (Cursor, Gemini CLI, Codex), `parry wrap -- <command>`, a terminal UI, an MCP server.
+A terminal UI, warnings and rollback notes for Cursor/Gemini/Codex, an MCP server.
 
 ## Changelog
 

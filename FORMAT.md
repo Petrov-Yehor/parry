@@ -78,7 +78,7 @@
 |---|---|---|
 | `format_version` | int | всегда `1` |
 | `id`, `project_id` | string | см. выше |
-| `agent` | string | `claude-code`, `manual`, `parry` (страховочный снимок) |
+| `agent` | string | `claude-code`, `cursor`, `gemini`, `codex` (v0.4), `wrap:<имя программы>` (v0.4), `manual`, `parry` (страховочный снимок) |
 | `session_id`, `command` | string \| null | из события агента |
 | `action` | string | `bash`, `manual`, `pre-restore`, `checkpoint` (v0.3) |
 | `backend` | string | `apfs_clone` или `reflink` |

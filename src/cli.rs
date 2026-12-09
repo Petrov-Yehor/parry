@@ -83,6 +83,14 @@ pub enum Command {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Snapshot, run a command (aider, scripts, …), then warn if it did damage
+    Wrap {
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// The command and its arguments (after `--`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Create a named checkpoint (or `list` / `rm <name>`)
     #[command(args_conflicts_with_subcommands = true)]
     Checkpoint {
@@ -203,6 +211,7 @@ pub fn run(cli: Cli) -> Result<()> {
             project,
         } => cmd_undo(args, reason, project),
         Command::Snapshot { message, project } => cmd_snapshot(message, project),
+        Command::Wrap { project, command } => cmd_wrap(command, project),
         Command::Checkpoint {
             sub,
             name,
@@ -572,6 +581,67 @@ fn cmd_snapshot(message: Option<String>, project: Option<PathBuf>) -> Result<()>
     Ok(())
 }
 
+/// `parry wrap -- cmd args…`: snapshot (agent `wrap:<program>`), run the command
+/// with inherited stdin/stdout/stderr, then the same quick check as the post hook.
+/// Parry problems never stop the command: they are reported on stderr. Exits with
+/// the command's exit code (128 + signal if it was killed by a signal).
+fn cmd_wrap(command: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| anyhow!("missing command after --"))?;
+    let program_name = std::path::Path::new(program)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.clone());
+    let snapshot = match open_project(project).and_then(|p| {
+        if let Some(reason) = unsafe_root_reason(&p.root) {
+            bail!("refusing to snapshot: {reason}");
+        }
+        let ev = Event {
+            cwd: p.root.clone(),
+            agent: format!("wrap:{program_name}"),
+            session_id: None,
+            action: "bash".to_string(),
+            command: Some(command.join(" ")),
+            name: None,
+        };
+        let meta = create_snapshot(&p, &ev)?;
+        Ok((p, meta))
+    }) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("parry: no snapshot taken ({e:#}); running the command anyway");
+            None
+        }
+    };
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .with_context(|| format!("cannot run {program}"))?;
+    if let Some((p, meta)) = snapshot {
+        if let Some(summary) = alert::quick_check(&p, &meta, alert::DEFAULT_BUDGET) {
+            if let Some(msg) = alert::warning(&summary, &Config::load(&p.store)) {
+                eprintln!("{msg}");
+            }
+        }
+    }
+    std::process::exit(exit_code(&status));
+}
+
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
 fn cmd_checkpoint(
     sub: Option<CheckpointCmd>,
     name: Option<String>,
@@ -738,14 +808,13 @@ fn cmd_tombstones(sub: Option<TombstonesCmd>, project: Option<PathBuf>) -> Resul
     Ok(())
 }
 
+const TARGETS: &str = "claude-code, cursor, gemini, codex";
+
+fn unsupported_target(target: &str) -> anyhow::Error {
+    anyhow!("unsupported target '{target}' (supported: {TARGETS}; for other tools use `parry wrap -- <command>`)")
+}
+
 fn cmd_install(target: String, settings: Option<PathBuf>, bin: Option<PathBuf>) -> Result<()> {
-    if target != "claude-code" {
-        bail!(
-            "unsupported target '{}' (only 'claude-code' is supported)",
-            target
-        );
-    }
-    let settings_path = settings.unwrap_or_else(claude::default_settings_path);
     let bin_path = match bin {
         Some(p) => p,
         None => std::env::current_exe()
@@ -753,14 +822,41 @@ fn cmd_install(target: String, settings: Option<PathBuf>, bin: Option<PathBuf>) 
             .canonicalize()
             .context("cannot canonicalize current executable path")?,
     };
-    let outcome = claude::install(&settings_path, &bin_path)?;
+    let (settings_path, outcome) = match target.as_str() {
+        "claude-code" => {
+            let p = settings.unwrap_or_else(claude::default_settings_path);
+            let o = claude::install(&p, &bin_path)?;
+            (p, o)
+        }
+        "cursor" => {
+            let p = settings.unwrap_or_else(adapter::cursor::default_path);
+            let o = adapter::cursor::install(&p, &bin_path)?;
+            (p, o)
+        }
+        "gemini" => {
+            let p = settings.unwrap_or_else(adapter::gemini::default_path);
+            let o = adapter::gemini::install(&p, &bin_path)?;
+            (p, o)
+        }
+        "codex" => {
+            let p = settings.unwrap_or_else(adapter::codex::default_path);
+            let o = adapter::codex::install(&p, &bin_path)?;
+            (p, o)
+        }
+        other => return Err(unsupported_target(other)),
+    };
     let label = match outcome {
         InstallOutcome::Installed => "Installed",
         InstallOutcome::Updated => "Updated",
         InstallOutcome::AlreadyInstalled => "Already installed",
     };
     println!("{}: {}", label, settings_path.display());
-    if claude::install_command(&settings_path, &bin_path)? {
+    match target.as_str() {
+        "codex" => println!("Codex runs user hooks only after you review and trust them: open Codex and run /hooks."),
+        "gemini" => println!("Gemini CLI asks before running new hooks; check them with /hooks in Gemini CLI."),
+        _ => {}
+    }
+    if target == "claude-code" && claude::install_command(&settings_path, &bin_path)? {
         println!(
             "Installed /parry command: {}",
             claude::command_path(&settings_path).display()
@@ -770,11 +866,35 @@ fn cmd_install(target: String, settings: Option<PathBuf>, bin: Option<PathBuf>) 
 }
 
 fn cmd_uninstall(target: String, settings: Option<PathBuf>) -> Result<()> {
-    if target != "claude-code" {
-        bail!(
-            "unsupported target '{}' (only 'claude-code' is supported)",
-            target
-        );
+    let other = match target.as_str() {
+        "claude-code" => None,
+        "cursor" => {
+            let p = settings
+                .clone()
+                .unwrap_or_else(adapter::cursor::default_path);
+            Some((adapter::cursor::uninstall(&p)?, p))
+        }
+        "gemini" => {
+            let p = settings
+                .clone()
+                .unwrap_or_else(adapter::gemini::default_path);
+            Some((adapter::gemini::uninstall(&p)?, p))
+        }
+        "codex" => {
+            let p = settings
+                .clone()
+                .unwrap_or_else(adapter::codex::default_path);
+            Some((adapter::codex::uninstall(&p)?, p))
+        }
+        other => return Err(unsupported_target(other)),
+    };
+    if let Some((removed, p)) = other {
+        if removed {
+            println!("Removed: {}", p.display());
+        } else {
+            println!("Nothing to remove: {}", p.display());
+        }
+        return Ok(());
     }
     let settings_path = settings.unwrap_or_else(claude::default_settings_path);
     let removed = claude::uninstall(&settings_path)?;
@@ -868,6 +988,20 @@ fn cmd_doctor(project: Option<PathBuf>) -> Result<()> {
 }
 
 pub fn run_hook(agent: &str, event: &str, stdin_text: &str) {
+    // Some agents need a JSON answer from the pre hook no matter what
+    // happened (Cursor blocks the command on missing/invalid JSON).
+    let answer = if event == "pre" {
+        adapter::by_name(agent).and_then(|a| a.pre_hook_stdout())
+    } else {
+        None
+    };
+    run_hook_inner(agent, event, stdin_text);
+    if let Some(a) = answer {
+        println!("{a}");
+    }
+}
+
+fn run_hook_inner(agent: &str, event: &str, stdin_text: &str) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
         "post" => try_post_hook(agent, stdin_text),
         "prompt" => try_prompt_hook(agent, stdin_text),

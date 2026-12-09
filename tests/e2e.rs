@@ -1430,3 +1430,215 @@ fn brief_text_and_json() {
 
     assert!(!brief(&["--since", "abc"]).status.success());
 }
+
+// ---------------------------------------------------------------------------
+// v0.4: other agents and parry wrap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cursor_hook_snapshots_and_always_allows() {
+    let store = TempDir::new().unwrap();
+    let td = make_project();
+    let root = td.path().canonicalize().unwrap();
+
+    let payload = json!({
+        "conversation_id": "c1",
+        "generation_id": "g1",
+        "hook_event_name": "beforeShellExecution",
+        "command": "rm -rf src",
+        "cwd": root.to_string_lossy(),
+        "workspace_roots": [root.to_string_lossy()]
+    });
+    let out = run_hook_raw(
+        store.path(),
+        &["hook", "--agent", "cursor"],
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "{\"permission\":\"allow\"}"
+    );
+    assert_eq!(journal_line_count(store.path()), 1);
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let journal = fs::read_to_string(dirs[0].join("journal.jsonl")).expect("read journal");
+    assert!(journal.contains("\"agent\":\"cursor\""), "{journal}");
+    assert!(journal.contains("rm -rf src"), "{journal}");
+
+    // Garbage stdin: still exit 0 and still allow.
+    let out = run_hook_raw(store.path(), &["hook", "--agent", "cursor"], "not json");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "{\"permission\":\"allow\"}"
+    );
+}
+
+#[test]
+fn gemini_hook_snapshots_and_prints_empty_json() {
+    let store = TempDir::new().unwrap();
+    let td = make_project();
+    let root = td.path().canonicalize().unwrap();
+
+    let payload = json!({
+        "session_id": "s",
+        "cwd": root.to_string_lossy(),
+        "hook_event_name": "BeforeTool",
+        "timestamp": "2026-12-09T00:00:00Z",
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "rm -rf src" }
+    });
+    let out = run_hook_raw(
+        store.path(),
+        &["hook", "--agent", "gemini"],
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    assert_eq!(journal_line_count(store.path()), 1);
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let journal = fs::read_to_string(dirs[0].join("journal.jsonl")).expect("read journal");
+    assert!(journal.contains("\"agent\":\"gemini\""), "{journal}");
+
+    let out = run_hook_raw(store.path(), &["hook", "--agent", "gemini"], "not json");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+}
+
+#[test]
+fn codex_hook_snapshots_silently() {
+    let store = TempDir::new().unwrap();
+    let td = make_project();
+    let root = td.path().canonicalize().unwrap();
+
+    let payload = json!({
+        "session_id": "s",
+        "cwd": root.to_string_lossy(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": "t1",
+        "tool_input": { "command": "rm -rf src" }
+    });
+    let out = run_hook_raw(
+        store.path(),
+        &["hook", "--agent", "codex"],
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "codex hook stdout must be empty, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(journal_line_count(store.path()), 1);
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let journal = fs::read_to_string(dirs[0].join("journal.jsonl")).expect("read journal");
+    assert!(journal.contains("\"agent\":\"codex\""), "{journal}");
+}
+
+#[test]
+fn install_other_agents_idempotent() {
+    for (target, file) in [
+        ("cursor", "hooks.json"),
+        ("gemini", "settings.json"),
+        ("codex", "hooks.json"),
+    ] {
+        let td = TempDir::new().unwrap();
+        let settings = td.path().join(file);
+
+        for _ in 0..2 {
+            run_ok(
+                au(td.path())
+                    .args(["install", target, "--settings"])
+                    .arg(&settings)
+                    .args(["--bin", "/opt/parry"]),
+            );
+        }
+        let text = fs::read_to_string(&settings).expect("read settings");
+        let needle = format!("/opt/parry hook --agent {}", target);
+        assert_eq!(
+            text.matches(&needle).count(),
+            1,
+            "exactly one hook for {} expected, got: {}",
+            target,
+            text
+        );
+
+        run_ok(
+            au(td.path())
+                .args(["uninstall", target, "--settings"])
+                .arg(&settings),
+        );
+        let text = fs::read_to_string(&settings).expect("read settings");
+        assert!(
+            !text.contains("hook --agent"),
+            "hook must be removed for {}, got: {}",
+            target,
+            text
+        );
+    }
+
+    // aider is not supported: install must fail and point at `parry wrap`.
+    let store = TempDir::new().unwrap();
+    let out = au(store.path())
+        .args(["install", "aider"])
+        .output()
+        .expect("spawn install aider");
+    assert!(!out.status.success(), "install aider must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("parry wrap"), "stderr: {err}");
+}
+
+#[test]
+fn wrap_runs_command_keeps_exit_code_and_warns() {
+    let store = TempDir::new().unwrap();
+    let td = make_project();
+    let root = td.path().canonicalize().unwrap();
+
+    // (a) Exit code is preserved and the command is journaled as wrap:<cmd>.
+    let out = au(store.path())
+        .args(["wrap", "--project"])
+        .arg(&root)
+        .args(["--", "sh", "-c", "exit 7"])
+        .output()
+        .expect("spawn wrap");
+    assert_eq!(out.status.code(), Some(7), "wrap must keep exit code");
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let journal = fs::read_to_string(dirs[0].join("journal.jsonl")).expect("read journal");
+    assert!(journal.contains("\"agent\":\"wrap:sh\""), "{journal}");
+
+    // (b) stdin/stdout are passed through.
+    let mut child = au(store.path())
+        .args(["wrap", "--project"])
+        .arg(&root)
+        .args(["--", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wrap cat");
+    child.stdin.as_mut().unwrap().write_all(b"hello\n").unwrap();
+    let out = child.wait_with_output().expect("wait wrap cat");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+
+    // (c) Destructive command warns on stderr, and undo restores the file.
+    let out = au(store.path())
+        .args(["wrap", "--project"])
+        .arg(&root)
+        .args(["--", "rm", ".env"])
+        .current_dir(&root)
+        .output()
+        .expect("spawn wrap rm");
+    assert_eq!(out.status.code(), Some(0));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Parry"), "stderr: {err}");
+    assert!(err.contains(".env"), "stderr: {err}");
+
+    run_ok(au(store.path()).args(["undo", "--project"]).arg(&root));
+    assert!(root.join(".env").exists(), ".env must be restored by undo");
+}
