@@ -129,9 +129,7 @@ pub fn warning(s: &Summary, cfg: &Config) -> Option<String> {
             (d, m) => format!("deleted {} and modified {} {}", d, m, files_word(m)),
         }
     };
-    Some(format!(
-        "⚠️ Parry: last command {body}. Undo: parry undo"
-    ))
+    Some(format!("⚠️ Parry: last command {body}. Undo: parry undo"))
 }
 
 fn list_names(paths: &[String]) -> String {
