@@ -7,6 +7,7 @@
 //! made inside `tree/`, and applies those changes back to the real project.
 
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -14,8 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::Config;
 use crate::core::diff::{self, Change, ChangeKind};
+#[cfg(target_os = "macos")]
 use crate::core::model::now_iso;
-use crate::core::store::{new_snapshot_id, write_atomic, Project};
+#[cfg(target_os = "macos")]
+use crate::core::store::new_snapshot_id;
+use crate::core::store::{write_atomic, Project};
 
 /// Contents of `tries/<id>/try.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,9 +441,12 @@ fn same_node(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::core::diff::ChangeKind;
+    #[cfg(target_os = "macos")]
     use std::fs;
 
+    #[cfg(target_os = "macos")]
     fn write(path: &Path, data: &[u8]) {
         if let Some(p) = path.parent() {
             fs::create_dir_all(p).unwrap();
@@ -447,6 +454,7 @@ mod tests {
         fs::write(path, data).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     fn setup() -> (tempfile::TempDir, tempfile::TempDir) {
         let store = tempfile::tempdir().unwrap();
         let proj = tempfile::tempdir().unwrap();
