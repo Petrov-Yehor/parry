@@ -48,7 +48,7 @@ The reason is optional: `parry undo -r "wrong dir"`.
 
 ## Install
 
-From source (needs Rust 1.86+):
+From source (needs Rust 1.88+):
 
 ```sh
 git clone https://github.com/Petrov-Yehor/parry
@@ -93,6 +93,7 @@ parry wrap -- aider     # anything else: snapshot, run the command, warn on stde
 | `parry switch <name>` | restore the whole project to a checkpoint; if the current state is not in any checkpoint, it is first saved as `auto-<time>` |
 | `parry brief [--minutes M \| --since ~N] [--json]` | short hand-over text for another model (default: last 30 minutes): agent commands, changed files, rollbacks; at most 1,500 characters, secrets masked as above, no LLM involved |
 | `parry tombstones` / `parry tombstones clear` | rollbacks remembered for the agent / forget them |
+| `parry ui` | terminal UI: snapshots on the left (checkpoint / pre-restore marked), changed files and a line diff on the right; `↑/↓`, `Enter` files, `u` undo to the selected snapshot, `r` restore the selected file (both ask y/n), `c` new checkpoint, `q` quit |
 | `parry wrap -- <command…>` | snapshot, run the command with the same stdin/stdout and exit code, then print the warning to stderr if it did damage |
 | `parry install cursor\|gemini\|codex` / `uninstall …` | hooks for other agents (see Install) |
 | `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
@@ -143,9 +144,14 @@ Different tools solve overlapping problems; this is not a ranking.
 
 ## Roadmap (plans, not promises)
 
-A terminal UI, warnings and rollback notes for Cursor/Gemini/Codex, an MCP server.
+Warnings and rollback notes for Cursor/Gemini/Codex, an MCP server.
 
 ## Changelog
+
+### 0.4.0
+- `parry install cursor | gemini | codex` (pre-command snapshots; formats from the official docs, not yet tested in the real tools).
+- `parry wrap -- <command…>` for any other tool (aider, scripts).
+- `parry ui`: terminal UI (ratatui). Minimum Rust version is now 1.88.
 
 ### 0.3.0
 - `parry checkpoint <name>` / `checkpoint list` / `checkpoint rm` and `parry switch <name>`: named snapshots that `gc` never deletes.

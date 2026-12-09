@@ -49,7 +49,7 @@ pub fn quick_check(project: &Project, meta: &SnapshotMeta, budget: Duration) -> 
     for name in &meta.entries {
         for item in WalkDir::new(tree.join(name)).follow_links(false) {
             tick += 1;
-            if tick % 64 == 0 && start.elapsed() > budget {
+            if tick.is_multiple_of(64) && start.elapsed() > budget {
                 return None;
             }
             let item = match item {

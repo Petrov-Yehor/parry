@@ -83,6 +83,11 @@ pub enum Command {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Terminal UI: snapshots, changed files, line diff, undo / restore / checkpoint
+    Ui {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
     /// Snapshot, run a command (aider, scripts, …), then warn if it did damage
     Wrap {
         #[arg(long)]
@@ -212,6 +217,7 @@ pub fn run(cli: Cli) -> Result<()> {
         } => cmd_undo(args, reason, project),
         Command::Snapshot { message, project } => cmd_snapshot(message, project),
         Command::Wrap { project, command } => cmd_wrap(command, project),
+        Command::Ui { project } => crate::tui::view::run(&open_project(project)?),
         Command::Checkpoint {
             sub,
             name,
@@ -351,7 +357,7 @@ fn print_restore(
 
 /// Restore and remember what was rolled back (negative memory). A failure to
 /// record never fails the restore itself: a warning goes to stderr.
-fn restore_and_remember(
+pub(crate) fn restore_and_remember(
     project: &Project,
     id: &str,
     paths: &[String],
@@ -1109,7 +1115,7 @@ fn try_hook(agent: &str, stdin_text: &str) -> Result<()> {
     }
 
     let count = journal::read_all(&project)?.len();
-    if count > 0 && count % 20 == 0 {
+    if count > 0 && count.is_multiple_of(20) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe)
                 .arg("gc")
