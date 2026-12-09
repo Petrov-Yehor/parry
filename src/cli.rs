@@ -15,6 +15,7 @@ use crate::core::gc;
 use crate::core::journal;
 use crate::core::model::Event;
 use crate::core::restore::restore;
+use crate::core::skip;
 use crate::core::snapshot::{create_snapshot, read_meta};
 use crate::core::store::{
     find_project_root, log_error, project_id, store_root, unsafe_root_reason, Project,
@@ -326,10 +327,29 @@ fn resolve_snapshot_id(project: &Project, input: &str) -> Result<String> {
 
 fn cmd_undo(args: Vec<String>, reason: Option<String>, project: Option<PathBuf>) -> Result<()> {
     let project = open_project(project)?;
+    let explicit = args.first().is_some_and(|f| f.starts_with('~'));
     let (spec, paths) = match args.split_first() {
         Some((first, rest)) if first.starts_with('~') => (first.clone(), rest.to_vec()),
         _ => ("~1".to_string(), args),
     };
+    let skipped = skip::skipped_since_latest(&project);
+    if let Some(last) = skipped.last() {
+        let msg = format!(
+            "Parry took NO snapshot before the last {} command(s): {}. Last one: `{}`.",
+            skipped.len(),
+            last.skipped.as_deref().unwrap_or("too large"),
+            truncate_command(last.command.as_deref().unwrap_or(""), 80)
+        );
+        if !explicit {
+            match resolve_snapshot_id(&project, "~1") {
+                Ok(id) => bail!(
+                    "{msg}\nThe newest snapshot {id} is older than these commands: rolling back to it also undoes them.\nTo do it anyway: parry undo ~1"
+                ),
+                Err(_) => bail!("{msg}\nThere is no snapshot to go back to. See `parry doctor`."),
+            }
+        }
+        eprintln!("warning: {msg}");
+    }
     let id = resolve_snapshot_id(&project, &spec)?;
     println!("Undoing to snapshot {id}");
     print_restore(&project, &id, &paths, reason)
@@ -668,6 +688,25 @@ fn cmd_list(project: Option<PathBuf>, limit: usize) -> Result<()> {
     let entries = journal::read_all(&project)?;
     let mut rows: Vec<(String, String, String, String, String, usize, String)> = Vec::new();
     for entry in entries.into_iter().rev() {
+        if let Some(why) = &entry.skipped {
+            // v0.5: the command ran without a snapshot (project too large).
+            rows.push((
+                "-".to_string(),
+                entry.ts.clone(),
+                entry.agent.clone(),
+                "NO SNAPSHOT".to_string(),
+                "-".to_string(),
+                0,
+                truncate_command(
+                    &format!("{} [{why}]", entry.command.as_deref().unwrap_or("")),
+                    60,
+                ),
+            ));
+            if rows.len() >= limit {
+                break;
+            }
+            continue;
+        }
         let meta_path = project
             .snapshots_dir()
             .join(&entry.snapshot_id)
@@ -1342,6 +1381,28 @@ fn try_prompt_hook(agent: &str, stdin_text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Snapshot for the pre hook. Test/debug overrides: `PARRY_BACKEND=copy`
+/// forces the copy (reflink-or-copy) backend, `PARRY_MAX_FILES=N` lowers its
+/// file limit (default 20 000).
+fn hook_snapshot(project: &Project, ev: &Event) -> Result<crate::core::model::SnapshotMeta> {
+    use crate::backend::reflink::{Limits, ReflinkBackend};
+    use crate::core::snapshot::{create_snapshot_with, SnapshotOptions};
+    let max_files = std::env::var("PARRY_MAX_FILES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    let opts = SnapshotOptions {
+        limits: max_files.map(|n| Limits {
+            max_files: n,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    if std::env::var("PARRY_BACKEND").is_ok_and(|v| v == "copy") {
+        return create_snapshot_with(project, ev, &ReflinkBackend, &opts);
+    }
+    create_snapshot_with(project, ev, &*select(&project.root), &opts)
+}
+
 fn try_hook(agent: &str, stdin_text: &str) -> Result<()> {
     let adapter = adapter::by_name(agent).ok_or_else(|| anyhow!("unknown agent '{}'", agent))?;
     let ev = adapter.parse_event(stdin_text)?;
@@ -1359,7 +1420,28 @@ fn try_hook(agent: &str, stdin_text: &str) -> Result<()> {
     }
 
     let project = Project::open(&root)?;
-    let meta = create_snapshot(&project, &ev)?;
+    let meta = match hook_snapshot(&project, &ev) {
+        Ok(m) => m,
+        Err(e) if skip::is_too_large(&e) => {
+            // Not silent: one warning per session + a journal line, so that
+            // `parry undo` can say honestly that there is no snapshot.
+            let cause = e.root_cause().to_string();
+            let detail = cause
+                .strip_prefix("reflink snapshot limit exceeded: ")
+                .unwrap_or(&cause);
+            skip::record(&project, &ev, detail)?;
+            if skip::should_warn(&project, ev.session_id.as_deref()) {
+                let text = skip::warning_text(detail);
+                if agent == "claude-code" {
+                    println!("{}", serde_json::json!({ "systemMessage": text }));
+                } else {
+                    eprintln!("{text}");
+                }
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(tid) = claude::tool_use_id(stdin_text) {
         if let Err(e) = alert::remember(&project, &tid, &meta.id) {
             log_error(

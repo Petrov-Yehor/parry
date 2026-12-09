@@ -1677,3 +1677,127 @@ fn doctor_reports_method_and_leaves_no_trace() {
         "doctor must not create a project in the store"
     );
 }
+
+// ---------------------------------------------------------------------------
+// v0.5 A2: copy backend over the limit -> no snapshot, one warning, honest undo
+// ---------------------------------------------------------------------------
+
+/// Pre hook with the copy backend and a low file limit; returns stdout.
+fn hook_limited(store: &Path, cwd: &Path, command: &str, max_files: Option<&str>) -> String {
+    let mut cmd = au(store);
+    cmd.env("PARRY_BACKEND", "copy");
+    if let Some(n) = max_files {
+        cmd.env("PARRY_MAX_FILES", n);
+    }
+    let mut child = cmd
+        .args(["hook", "--agent", "claude-code"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn parry hook");
+    let payload = json!({
+        "cwd": cwd.to_string_lossy(),
+        "session_id": "big",
+        "tool_name": "Bash",
+        "tool_input": { "command": command }
+    });
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "hook must always exit 0");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn too_large_hook_warns_once_and_undo_says_no_snapshot() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    let first = hook_limited(store.path(), &proj, "rm -rf src", Some("2"));
+    let v: serde_json::Value = serde_json::from_str(first.trim()).expect("JSON warning");
+    let msg = v["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.contains("too large") && msg.contains("NOT protected"),
+        "{msg}"
+    );
+    let second = hook_limited(store.path(), &proj, "rm .env", Some("2"));
+    assert!(
+        second.trim().is_empty(),
+        "warn only once per session: {second}"
+    );
+
+    // No snapshot exists; journal has two NO SNAPSHOT lines.
+    let snaps = fs::read_dir(store.path().join("projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read_dir(snaps.join("snapshots.noindex"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let list = run_ok(au(store.path()).args(["list", "--project"]).arg(&proj));
+    let list = String::from_utf8_lossy(&list.stdout);
+    assert_eq!(list.matches("NO SNAPSHOT").count(), 2, "{list}");
+
+    let undo = au(store.path())
+        .args(["undo", "--project"])
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!undo.status.success());
+    let err = String::from_utf8_lossy(&undo.stderr);
+    assert!(
+        err.contains("NO snapshot before the last 2 command"),
+        "{err}"
+    );
+    assert!(err.contains("no snapshot to go back to"), "{err}");
+    assert!(proj.join("src/main.rs").exists(), "nothing restored");
+}
+
+#[test]
+fn too_large_after_real_snapshot_undo_refuses_by_default() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    // Small enough: a real snapshot via the copy backend.
+    assert!(hook_limited(store.path(), &proj, "ls", None)
+        .trim()
+        .is_empty());
+    let id = latest_snapshot_id(store.path());
+    // Project "grew": next command is skipped.
+    hook_limited(store.path(), &proj, "rm README.md", Some("2"));
+    fs::remove_file(proj.join("README.md")).unwrap();
+
+    let undo = au(store.path())
+        .args(["undo", "--project"])
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!undo.status.success());
+    let err = String::from_utf8_lossy(&undo.stderr);
+    assert!(err.contains(&id) && err.contains("parry undo ~1"), "{err}");
+    assert!(
+        !proj.join("README.md").exists(),
+        "default undo must not restore"
+    );
+
+    // Explicit ~1 proceeds, with a warning.
+    let out = run_ok(
+        au(store.path())
+            .args(["undo", "~1", "--project"])
+            .arg(&proj),
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: Parry took NO snapshot"));
+    assert!(proj.join("README.md").exists());
+}

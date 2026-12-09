@@ -169,7 +169,7 @@ pub fn render(r: &Report) -> String {
             "Snapshot method: {k} (copy-on-write: instant, no extra disk space)"
         )),
         Ok(CloneProbe::Copy { reason }) => lines.push(format!(
-            "Snapshot method: COPY — clones are not supported on this filesystem ({reason}). Snapshots will be full copies: slower and use disk space. Projects over 20000 files or 500 MB are not snapshotted."
+            "Snapshot method: COPY — clones are not supported on this filesystem ({reason}). Snapshots will be full copies: slower and use disk space. Projects over 20000 files or 500 MB (or taking over 2 s to copy) are not snapshotted."
         )),
         Err(e) => lines.push(format!("Snapshot method: unknown ({e})")),
     }

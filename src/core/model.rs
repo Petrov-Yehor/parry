@@ -74,6 +74,10 @@ pub struct JournalEntry {
     /// Checkpoint name (v0.3, optional; absent in older lines).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// v0.5: the command ran WITHOUT a snapshot (e.g. "too large: …");
+    /// `snapshot_id` is then empty. Optional; absent in older lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
 }
 
 #[cfg(test)]

@@ -8,3 +8,5 @@
 - **PostToolUse warning is in Russian** (`src/core/alert.rs:136`: "последняя команда … Откат: parry undo") while README/docs are English and say `⚠️ Parry: … Undo: parry undo`. Found while preparing the demo (2026-12-09). Not changed (out of scope of the launch-prep task); decide before publishing: switch to English (tests in `tests/e2e.rs` may match the text) or document.
 
 - **Подстановка команд в своих командах** (v0.5): `X=$(rm -rf src) parry list` или `parry list $(rm -rf src)` — хук считает команду своей и снимок не делает, хотя `$(…)` выполнит rm. Так было и до v0.5 для `parry … $(…)`. Агенты так не пишут; при желании — не считать своими команды с `$(`/`` ` `` вне простых присваиваний.
+
+- **Большой проект на copy-бэкенде: ~2 с задержки на каждую команду** (v0.5, замер: FAT32-образ, 21 000 файлов, debug-сборка, `secs=2`). Хук каждый раз пытается снять снимок и упирается в лимит 2 с. Идея: после пропуска в этой сессии N минут не пытаться (риск: проект уменьшился, а снимков нет).

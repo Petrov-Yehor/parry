@@ -131,6 +131,7 @@ pub fn create_snapshot_with(
         action: ev.action.clone(),
         command: ev.command.clone(),
         name: ev.name.clone(),
+        skipped: None,
     };
     if let Err(e) = journal::append(project, &je) {
         let _ = fs::remove_dir_all(&snap_dir);

@@ -354,6 +354,7 @@ mod tests {
             action: action.to_string(),
             command: command.map(|s| s.to_string()),
             name: None,
+            skipped: None,
         };
         journal::append(project, &e).unwrap();
     }
