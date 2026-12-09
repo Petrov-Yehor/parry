@@ -49,6 +49,9 @@ pub enum Command {
         project: Option<PathBuf>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Machine-readable output (used by the menu-bar app)
+        #[arg(long)]
+        json: bool,
     },
     /// Show differences between a snapshot and the current disk state
     Diff {
@@ -233,7 +236,17 @@ pub enum TombstonesCmd {
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Hook { .. } => Ok(()),
-        Command::List { project, limit } => cmd_list(project, limit),
+        Command::List {
+            project,
+            limit,
+            json,
+        } => {
+            if json {
+                cmd_list_json(project, limit)
+            } else {
+                cmd_list(project, limit)
+            }
+        }
         Command::Diff {
             snapshot_id,
             project,
@@ -726,6 +739,39 @@ fn truncate_command(cmd: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// `parry list --json`: newest first, the same rows as the table (snapshots
+/// that still exist and NO SNAPSHOT lines). Stable field names for clients.
+fn cmd_list_json(project: Option<PathBuf>, limit: usize) -> Result<()> {
+    let project = open_project(project)?;
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for entry in journal::read_all(&project)?.into_iter().rev() {
+        if rows.len() >= limit {
+            break;
+        }
+        if entry.skipped.is_some() {
+            rows.push(serde_json::json!({
+                "id": null, "ts": entry.ts, "agent": entry.agent, "action": entry.action,
+                "command": entry.command, "name": null, "entries": 0, "duration_ms": null,
+                "skipped": entry.skipped,
+            }));
+            continue;
+        }
+        let Ok(meta) = read_meta(&project, &entry.snapshot_id) else {
+            continue; // removed by gc
+        };
+        rows.push(serde_json::json!({
+            "id": meta.id, "ts": entry.ts, "agent": meta.agent, "action": meta.action,
+            "command": meta.command, "name": meta.name, "entries": meta.entries.len(),
+            "duration_ms": meta.duration_ms, "skipped": null,
+        }));
+    }
+    println!(
+        "{}",
+        serde_json::json!({ "project": project.root.to_string_lossy(), "snapshots": rows })
+    );
+    Ok(())
 }
 
 fn cmd_list(project: Option<PathBuf>, limit: usize) -> Result<()> {

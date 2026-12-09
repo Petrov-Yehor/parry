@@ -1971,3 +1971,44 @@ fn try_discard_removes_sandbox() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+// ---------------------------------------------------------------------------
+// v0.5 C1: parry list --json (read by the menu-bar app)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_json_has_snapshots_and_skipped_lines() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    hook(store.path(), &proj, "rm -rf src");
+    hook_limited(store.path(), &proj, "ls", Some("1"));
+
+    let out = run_ok(
+        au(store.path())
+            .args(["list", "--json", "--project"])
+            .arg(&proj),
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(v["project"].as_str().unwrap(), proj.to_string_lossy());
+    let rows = v["snapshots"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{v}");
+    assert!(
+        rows[0]["id"].is_null()
+            && rows[0]["skipped"]
+                .as_str()
+                .unwrap()
+                .starts_with("too large")
+    );
+    assert_eq!(rows[1]["command"], "rm -rf src");
+    assert_eq!(rows[1]["agent"], "claude-code");
+    assert!(rows[1]["id"].as_str().unwrap().len() > 10);
+
+    let one = run_ok(
+        au(store.path())
+            .args(["list", "--json", "--limit", "1", "--project"])
+            .arg(&proj),
+    );
+    let v: serde_json::Value = serde_json::from_slice(&one.stdout).unwrap();
+    assert_eq!(v["snapshots"].as_array().unwrap().len(), 1);
+}

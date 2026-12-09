@@ -122,6 +122,7 @@ parry wrap -- aider     # anything else: snapshot, run the command, warn on stde
 | `parry gc --older-than 30d` | remove snapshots and journal lines older than the given age (`d`, `h`, `m`); checkpoints and the last 5 snapshots are kept |
 | `parry try -- <command…>` | macOS APFS only: run the command in a copy-on-write clone of the whole project (including `target/`, `node_modules/`); prints what changed and returns the command's exit code |
 | `parry try apply <id> [--force]` / `try discard <id>` / `try list` | copy only the changed files into the project (a `pre-apply` snapshot first, so `parry undo` reverts it; refuses if you changed the same files meanwhile, unless `--force`) / delete the sandbox / list sandboxes |
+| `parry list --json` | the same list for scripts and the menu-bar app |
 | `parry doctor` | version, store path and permissions (expects `0700`), snapshot method found by a real trial clone (`clonefile` / `reflink` / copy), which binary each agent's hook calls, `parry` on `PATH`; no network |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
 
@@ -182,6 +183,7 @@ Warnings and rollback notes for Cursor/Gemini/Codex, an MCP server.
 - Projects too large for a copy snapshot: one warning per session, `NO SNAPSHOT` lines in `parry list`, honest `parry undo` (journal lines get an optional `skipped` field; format is still version 1).
 - `parry gc --older-than 30d`; every `gc` also drops journal lines of long-deleted snapshots, so the journal does not grow forever.
 - `parry try -- <command>` / `try apply` / `try discard` / `try list`: copy-on-write sandbox (macOS APFS).
+- `parry list --json`; `macos/ParryBar`: an experimental menu-bar skeleton (unsigned, build with `swift build`).
 - Parry's own commands are no longer snapshotted when run as `VAR=… parry …`, `env … parry …`, `sh -c 'parry …'` or `cargo run --bin parry`.
 
 ### 0.4.0
