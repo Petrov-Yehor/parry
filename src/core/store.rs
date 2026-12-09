@@ -52,6 +52,22 @@ pub fn store_root() -> PathBuf {
     new
 }
 
+/// Snapshots hold secrets (.env, keys): make `dir` private to the user
+/// (0700 on unix). Best-effort, errors ignored.
+pub fn make_private(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(dir) {
+            if m.permissions().mode() & 0o777 != 0o700 {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// Rename `old` to `new` if `old` exists and `new` does not. Best-effort.
 pub fn migrate_legacy_store(old: &Path, new: &Path) {
     if old.is_dir() && !new.exists() && fs::rename(old, new).is_ok() {
@@ -191,6 +207,7 @@ impl Project {
 
         fs::create_dir_all(&project.store)
             .with_context(|| format!("create store {}", project.store.display()))?;
+        make_private(&project.store);
         fs::create_dir_all(project.store.join("logs")).with_context(|| "create logs dir")?;
         fs::create_dir_all(project.dir())
             .with_context(|| format!("create project dir {}", project.dir().display()))?;
@@ -370,6 +387,21 @@ fn set_backup_exclude(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn open_in_makes_store_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+        let root = tmp.path().join("proj");
+        fs::create_dir_all(&root).unwrap();
+        Project::open_in(&store, &root).unwrap();
+        let mode = fs::metadata(&store).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
     #[test]
     fn migrate_renames_legacy_store_only_when_new_absent() {
         let td = tempfile::tempdir().unwrap();

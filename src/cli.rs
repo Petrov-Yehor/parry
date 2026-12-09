@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1162,56 +1161,81 @@ fn cmd_gc(keep: Option<usize>, max_age: Option<u64>, project: Option<PathBuf>) -
 }
 
 fn cmd_doctor(project: Option<PathBuf>) -> Result<()> {
+    use crate::core::doctor;
     let store = store_root();
-    println!("Parry version: {}", env!("CARGO_PKG_VERSION"));
-    println!("Store: {}", store.display());
-
-    let writable = {
-        let _ = std::fs::create_dir_all(&store);
+    let writable = std::fs::create_dir_all(&store).is_ok() && {
+        crate::core::store::make_private(&store);
         let probe = store.join(format!(".parry-doctor-{}", std::process::id()));
-        match std::fs::File::create(&probe) {
-            Ok(mut f) => {
-                let _ = f.write_all(b"ok");
-                let _ = std::fs::remove_file(&probe);
-                true
-            }
-            Err(_) => false,
-        }
+        let ok = std::fs::write(&probe, b"ok").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
     };
-    println!("Store writable: {}", if writable { "yes" } else { "no" });
+    #[cfg(unix)]
+    let store_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&store)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let store_mode = None;
 
-    let project = open_project(project)?;
-    println!("Project root: {}", project.root.display());
-    println!("Project id: {}", project.id);
-
+    let cwd = match project {
+        Some(p) => p,
+        None => std::env::current_dir().context("current dir")?,
+    };
+    let root = find_project_root(&cwd).ok();
     #[cfg(target_os = "macos")]
-    {
-        let fs = crate::backend::apfs::fs_type_name(&project.root)
-            .unwrap_or_else(|_| "unknown".to_string());
-        println!("Filesystem: {}", fs);
-    }
+    let fs_type = root
+        .as_deref()
+        .and_then(|r| crate::backend::apfs::fs_type_name(r).ok());
     #[cfg(not(target_os = "macos"))]
-    {
-        println!("Filesystem: unknown");
-    }
+    let fs_type: Option<String> = None;
+    // Real trial clone from the project into the store (not a guess by FS name).
+    let probe = match &root {
+        None => Err("not inside a project".to_string()),
+        Some(r) => match unsafe_root_reason(r) {
+            Some(reason) => Err(format!("this folder is never snapshotted: {reason}")),
+            None => crate::backend::probe_clone(r, &store).map_err(|e| e.to_string()),
+        },
+    };
+    let exe = std::env::current_exe().ok();
+    let path_parry = std::env::var_os("PATH")
+        .and_then(|p| doctor::find_on_path(&p, "parry"))
+        .map(|p| {
+            let st = doctor::bin_status(&p, exe.as_deref());
+            (p, st)
+        });
+    let cargo_bin_on_path = match (std::env::var_os("PATH"), dirs::home_dir()) {
+        (Some(p), Some(h)) => std::env::split_paths(&p).any(|d| d == h.join(".cargo").join("bin")),
+        _ => false,
+    };
+    let report = doctor::Report {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        store: store.clone(),
+        store_mode,
+        store_writable: writable,
+        project_root: root.clone(),
+        fs_type,
+        probe,
+        hooks: doctor::collect_hooks(),
+        path_parry,
+        cargo_bin_on_path,
+    };
+    print!("{}", doctor::render(&report));
 
-    let backend = select(&project.root);
-    println!("Backend: {}", backend.name());
-
-    let count = gc::list_existing(&project).len();
-    println!("Snapshots: {}", count);
-
-    let settings = claude::default_settings_path();
-    for (event, ok) in claude::hook_status(&settings) {
-        println!(
-            "Claude Code hook {}: {}",
-            event,
-            if ok { "yes" } else { "no" }
-        );
+    // Existing project only: doctor must not create one in the store.
+    if let Some(r) = &root {
+        if store.join("projects").join(project_id(r)).is_dir() {
+            let p = Project::open_in(&store, r)?;
+            println!("Snapshots: {}", gc::list_existing(&p).len());
+        } else {
+            println!("Snapshots: 0 (no history for this project yet)");
+        }
     }
     println!(
         "Claude Code /parry command: {}",
-        if claude::command_installed(&settings) {
+        if claude::command_installed(&claude::default_settings_path()) {
             "yes"
         } else {
             "no"

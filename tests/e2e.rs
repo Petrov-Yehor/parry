@@ -1642,3 +1642,38 @@ fn wrap_runs_command_keeps_exit_code_and_warns() {
     run_ok(au(store.path()).args(["undo", "--project"]).arg(&root));
     assert!(root.join(".env").exists(), ".env must be restored by undo");
 }
+
+// ---------------------------------------------------------------------------
+// v0.5: doctor (real clone probe, store permissions, no side effects)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn doctor_reports_method_and_leaves_no_trace() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+    let before: Vec<_> = fs::read_dir(&proj)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+
+    let doc = run_ok(au(store.path()).arg("doctor").arg("--project").arg(&proj));
+    let out = String::from_utf8_lossy(&doc.stdout);
+    assert!(out.contains("Snapshot method: "), "{out}");
+    assert!(!out.contains("Snapshot method: unknown"), "{out}");
+    #[cfg(unix)]
+    assert!(out.contains("Store permissions: 0700 (ok)"), "{out}");
+    assert!(out.contains("Hook claude-code: "), "{out}");
+    assert!(out.contains("Snapshots: 0"), "{out}");
+
+    let after: Vec<_> = fs::read_dir(&proj)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before.len(), after.len(), "probe file left in project");
+    assert!(
+        !store.path().join("projects").exists()
+            || fs::read_dir(store.path().join("projects")).unwrap().count() == 0,
+        "doctor must not create a project in the store"
+    );
+}

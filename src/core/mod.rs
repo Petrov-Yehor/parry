@@ -3,6 +3,7 @@ pub mod brief;
 pub mod checkpoint;
 pub mod config;
 pub mod diff;
+pub mod doctor;
 pub mod gc;
 pub mod journal;
 pub mod model;
