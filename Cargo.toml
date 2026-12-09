@@ -1,6 +1,6 @@
 [package]
 name = "parry-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.86"
 description = "Time machine for AI agent shell actions: snapshot before every command, restore in one command"
