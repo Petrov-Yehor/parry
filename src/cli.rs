@@ -404,16 +404,105 @@ fn remember_rollback(
 /// (SPEC 3.1 exception): `parry undo` run by the agent must not snapshot the
 /// already-broken state.
 pub fn is_own_command(cmd: &str) -> bool {
-    let t = cmd.trim_start();
-    let first = match t.chars().next() {
-        Some(q @ ('"' | '\'')) => match t[1..].find(q) {
-            Some(end) => &t[1..1 + end],
-            None => return false,
-        },
-        Some(_) => t.split_whitespace().next().unwrap_or(""),
-        None => return false,
+    is_own_command_in(cmd, None)
+}
+
+/// True if the command, after stripping leading environment assignments,
+/// `env` wrappers, `sh|bash|zsh -c "…"` wrappers and `cargo run` invocations,
+/// runs the parry binary. `cwd` is used to decide whether a bare
+/// `cargo run` targets this project (its `Cargo.toml` has `name = "parry-cli"`).
+/// Chains (`a && parry`) are NOT own commands: only the first program counts.
+pub fn is_own_command_in(cmd: &str, cwd: Option<&std::path::Path>) -> bool {
+    let words = shell_words(cmd, 64);
+    is_own_words(&words, cwd, 0)
+}
+
+/// Maximum recursion depth for `sh -c "…"` unwrapping.
+const MAX_DEPTH: usize = 3;
+
+fn is_own_words(words: &[String], cwd: Option<&std::path::Path>, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let mut i = 0usize;
+    // 1. Leading NAME=value assignments.
+    while i < words.len() && is_env_assignment(&words[i]) {
+        i += 1;
+    }
+    if i >= words.len() {
+        return false;
+    }
+    // 2. `env` wrapper.
+    if is_program(&words[i], "env") {
+        i += 1;
+        loop {
+            if i >= words.len() {
+                return false;
+            }
+            let w = &words[i];
+            if w == "--" {
+                i += 1;
+                break;
+            } else if w == "-u" {
+                i += 2;
+            } else if matches!(w.as_str(), "-i" | "-" | "--ignore-environment")
+                || w.starts_with("--unset=")
+                || is_env_assignment(w)
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= words.len() {
+            return false;
+        }
+    }
+    // 3. `sh|bash|zsh -c "…"` wrapper.
+    if is_program(&words[i], "sh") || is_program(&words[i], "bash") || is_program(&words[i], "zsh")
+    {
+        if i + 1 < words.len() && matches!(words[i + 1].as_str(), "-c" | "-lc" | "-ec") {
+            if i + 2 >= words.len() {
+                return false;
+            }
+            let inner = shell_words(&words[i + 2], 64);
+            return is_own_words(&inner, cwd, depth + 1);
+        }
+        return false;
+    }
+    // 4. `cargo run` wrapper.
+    if is_program(&words[i], "cargo") {
+        return is_own_cargo_run(&words[i + 1..], cwd);
+    }
+    // 5. The program itself.
+    is_parry_program(&words[i])
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some(eq) = word.find('=') else {
+        return false;
     };
-    let path = std::path::Path::new(first);
+    let name = &word[..eq];
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_program(word: &str, name: &str) -> bool {
+    if word == name {
+        return true;
+    }
+    std::path::Path::new(word)
+        .file_name()
+        .and_then(|n| n.to_str())
+        == Some(name)
+}
+
+fn is_parry_program(word: &str) -> bool {
+    let path = std::path::Path::new(word);
     if path.file_name().and_then(|n| n.to_str()) == Some("parry") {
         return true;
     }
@@ -421,6 +510,144 @@ pub fn is_own_command(cmd: &str) -> bool {
         (Ok(exe), Ok(p)) => std::fs::canonicalize(exe).map(|e| e == p).unwrap_or(false),
         _ => false,
     }
+}
+
+fn is_own_cargo_run(args: &[String], cwd: Option<&std::path::Path>) -> bool {
+    let mut i = 0usize;
+    // Optional `+toolchain`.
+    if i < args.len() && args[i].starts_with('+') {
+        i += 1;
+    }
+    if i >= args.len() {
+        return false;
+    }
+    if args[i] != "run" && args[i] != "r" {
+        return false;
+    }
+    i += 1;
+    // Only look at words before a standalone `--`.
+    let end = args[i..]
+        .iter()
+        .position(|w| w == "--")
+        .map(|p| i + p)
+        .unwrap_or(args.len());
+    let mut saw_bin = false;
+    let mut saw_pkg = false;
+    let mut j = i;
+    while j < end {
+        let w = &args[j];
+        if w == "--bin" {
+            if j + 1 >= end {
+                return false;
+            }
+            if args[j + 1] != "parry" {
+                return false;
+            }
+            saw_bin = true;
+            j += 2;
+        } else if let Some(v) = w.strip_prefix("--bin=") {
+            if v != "parry" {
+                return false;
+            }
+            saw_bin = true;
+            j += 1;
+        } else if w == "-p" || w == "--package" {
+            if j + 1 >= end {
+                return false;
+            }
+            if args[j + 1] != "parry-cli" {
+                return false;
+            }
+            saw_pkg = true;
+            j += 2;
+        } else if let Some(v) = w.strip_prefix("--package=") {
+            if v != "parry-cli" {
+                return false;
+            }
+            saw_pkg = true;
+            j += 1;
+        } else {
+            j += 1;
+        }
+    }
+    if saw_bin || saw_pkg {
+        return true;
+    }
+    let Some(dir) = cwd else {
+        return false;
+    };
+    match std::fs::read_to_string(dir.join("Cargo.toml")) {
+        Ok(text) => text.lines().any(|l| l.trim() == "name = \"parry-cli\""),
+        Err(_) => false,
+    }
+}
+
+/// Split the start of a shell command into words. Splits on ASCII whitespace,
+/// honours single and double quotes (quotes removed, a quoted span may contain
+/// spaces and is part of the current word), stops at the first unquoted `;`,
+/// `&`, `|` or newline, and returns at most `max` words.
+fn shell_words(s: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                in_word = true;
+                let quote = c;
+                for q in chars.by_ref() {
+                    if q == quote {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            // `$(…)` / `…` stay inside the current word (spaces included).
+            '$' if chars.peek() == Some(&'(') => {
+                in_word = true;
+                cur.push(c);
+                let mut depth = 0usize;
+                for q in chars.by_ref() {
+                    cur.push(q);
+                    match q {
+                        '(' => depth += 1,
+                        ')' if depth <= 1 => break,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            '`' => {
+                in_word = true;
+                cur.push(c);
+                for q in chars.by_ref() {
+                    cur.push(q);
+                    if q == '`' {
+                        break;
+                    }
+                }
+            }
+            ';' | '&' | '|' | '\n' => break,
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                    if out.len() >= max {
+                        return out;
+                    }
+                }
+            }
+            _ => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word && out.len() < max {
+        out.push(cur);
+    }
+    out
 }
 
 fn truncate_command(cmd: &str, max: usize) -> String {
@@ -1094,7 +1321,11 @@ fn try_prompt_hook(agent: &str, stdin_text: &str) -> Result<()> {
 fn try_hook(agent: &str, stdin_text: &str) -> Result<()> {
     let adapter = adapter::by_name(agent).ok_or_else(|| anyhow!("unknown agent '{}'", agent))?;
     let ev = adapter.parse_event(stdin_text)?;
-    if ev.command.as_deref().is_some_and(is_own_command) {
+    if ev
+        .command
+        .as_deref()
+        .is_some_and(|c| is_own_command_in(c, Some(&ev.cwd)))
+    {
         return Ok(());
     }
     let root = find_project_root(&ev.cwd)?;
@@ -1222,7 +1453,7 @@ mod v02_tests {
         assert!(is_own_command("  /usr/local/bin/parry restore x"));
         assert!(is_own_command("\"/a b/parry\" undo"));
         assert!(!is_own_command("ls && parry undo"));
-        assert!(!is_own_command("PARRY_STORE=x parry undo"));
+        assert!(is_own_command("PARRY_STORE=x parry undo"));
         assert!(!is_own_command("echo parry"));
         assert!(!is_own_command("parryx undo"));
         assert!(!is_own_command(""));
@@ -1235,5 +1466,55 @@ mod v02_tests {
         assert_eq!(parse_back("~0"), None);
         assert_eq!(parse_back("~x"), None);
         assert_eq!(parse_back("3"), None);
+    }
+
+    #[test]
+    fn own_command_variants() {
+        // true
+        assert!(is_own_command(
+            "PARRY_STORE=$(mktemp -d) target/release/parry --help"
+        ));
+        assert!(is_own_command(
+            "A=1 B='x y' /Users/me/proj/target/release/parry list"
+        ));
+        assert!(is_own_command("env PARRY_STORE=/tmp/s parry undo"));
+        assert!(is_own_command("env -i HOME=/h ./target/debug/parry list"));
+        assert!(is_own_command("/usr/bin/env -u FOO parry list"));
+        assert!(is_own_command("sh -c 'parry undo -r test'"));
+        assert!(is_own_command("bash -lc \"PARRY_STORE=x parry list\""));
+        assert!(is_own_command("cargo run --bin parry -- undo"));
+        assert!(is_own_command(
+            "cargo +1.88 run --release --bin=parry -- list"
+        ));
+        assert!(is_own_command("cargo r -p parry-cli -- list"));
+        // false
+        assert!(!is_own_command("cargo run -- undo"));
+        assert!(!is_own_command("cargo run --bin other -- parry"));
+        assert!(!is_own_command(
+            "cargo build && ./target/release/parry list"
+        ));
+        assert!(!is_own_command("env rm -rf src"));
+        assert!(!is_own_command("sh -c 'rm -rf src && parry undo'"));
+        assert!(!is_own_command("X=1 rm parry"));
+        assert!(!is_own_command("sh -c"));
+    }
+
+    #[test]
+    fn own_command_cargo_run_in_parry_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"parry-cli\"\n",
+        )
+        .unwrap();
+        assert!(is_own_command_in("cargo run -- undo", Some(dir.path())));
+
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other.path().join("Cargo.toml"),
+            "[package]\nname = \"other\"\n",
+        )
+        .unwrap();
+        assert!(!is_own_command_in("cargo run -- undo", Some(other.path())));
     }
 }
