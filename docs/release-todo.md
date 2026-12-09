@@ -7,9 +7,11 @@
 5. **Verify `/parry`** in real Claude Code (`~/.claude/commands/parry.md` is not confirmed word for word in the docs; fallback: install as a skill).
 6. **crates.io:** `cargo login`, `cargo publish --dry-run`, then `cargo publish`. The name `parry-cli` may be taken; check on crates.io first.
 7. **Tag:** `git tag v0.2.0 && git push origin v0.2.0` → release workflow builds archives + sha256.
-8. **Homebrew tap:**
-   - create a public GitHub repo `Petrov-Yehor/homebrew-tap`;
-   - copy `packaging/parry.rb` to `Formula/parry.rb`; fill `sha256` of the source tarball: `curl -sL https://github.com/Petrov-Yehor/parry/archive/refs/tags/v0.2.0.tar.gz | shasum -a 256`;
-   - `brew install Petrov-Yehor/tap/parry` and `brew test parry`;
-   - after the release, optionally switch to variant B (prebuilt archives; commented at the bottom of the file) with sha256 values from the release assets.
+8. **Homebrew tap** (formula uses the prebuilt v0.2.0 release archives; sha256 already filled in and checked against the `.sha256` assets):
+   - create a public GitHub repo `Petrov-Yehor/homebrew-tap` (the name must start with `homebrew-`);
+   - copy `packaging/parry.rb` to `Formula/parry.rb` in it, commit, push;
+   - check: `brew install Petrov-Yehor/tap/parry && parry --version && brew test parry`;
+   - optional: `brew audit --strict --online Petrov-Yehor/tap/parry`;
+   - on every new release: change `version` and the three URLs, take the sha256 values from the `parry-<ver>-<target>.tar.gz.sha256` release assets.
+   - Note: there is no Linux arm64 archive yet; `brew install` on Linux arm64 will fail.
 9. **Posts** (r/ClaudeCode, r/ClaudeAI, Show HN): only after steps 2–7; use the measured numbers from the README and mention the limits.
