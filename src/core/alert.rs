@@ -1,6 +1,6 @@
 //! Post-command warning: quick comparison of a snapshot with the disk.
 //!
-//! Never inspects the command text. Compares only sizes/existence (no hashing)
+//! Never inspects the command text. Compares only existence, size and mtime (no hashing)
 //! under a hard time budget; on timeout the caller stays silent.
 
 use std::fs;
@@ -26,6 +26,8 @@ pub struct Summary {
     pub sensitive_deleted: Vec<String>,
     /// Sensitive files that were emptied (relative paths).
     pub sensitive_zeroed: Vec<String>,
+    /// Sensitive files that were overwritten (size or mtime changed, not empty).
+    pub sensitive_modified: Vec<String>,
 }
 
 /// `.env*`, `*.db`, `*.sqlite*`, `*.pem`, `*.key` (by file name only).
@@ -62,7 +64,9 @@ pub fn quick_check(project: &Project, meta: &SnapshotMeta, budget: Duration) -> 
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            let snap_len = item.metadata().map(|m| m.len()).unwrap_or(0);
+            let snap_md = item.metadata().ok();
+            let snap_len = snap_md.as_ref().map_or(0, |m| m.len());
+            let snap_mtime = snap_md.as_ref().and_then(|m| m.modified().ok());
             let base = rel
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -77,10 +81,16 @@ pub fn quick_check(project: &Project, meta: &SnapshotMeta, budget: Duration) -> 
                 }
                 Err(_) => {}
                 Ok(m) => {
-                    if ft.is_file() && m.is_file() && m.len() != snap_len {
+                    let changed = m.len() != snap_len || m.modified().ok() != snap_mtime;
+                    if ft.is_file() && m.is_file() && changed {
                         s.modified += 1;
-                        if sensitive && m.len() == 0 {
-                            s.sensitive_zeroed.push(rel.to_string_lossy().into_owned());
+                        if sensitive {
+                            let rel = rel.to_string_lossy().into_owned();
+                            if m.len() == 0 {
+                                s.sensitive_zeroed.push(rel);
+                            } else {
+                                s.sensitive_modified.push(rel);
+                            }
                         }
                     }
                 }
@@ -103,7 +113,9 @@ fn files_word(n: usize) -> &'static str {
 
 /// Warning text, or `None` when the command looks harmless.
 pub fn warning(s: &Summary, cfg: &Config) -> Option<String> {
-    let sensitive = !s.sensitive_deleted.is_empty() || !s.sensitive_zeroed.is_empty();
+    let sensitive = !s.sensitive_deleted.is_empty()
+        || !s.sensitive_zeroed.is_empty()
+        || !s.sensitive_modified.is_empty();
     if !sensitive && s.deleted + s.modified < cfg.alert_threshold {
         return None;
     }
@@ -115,7 +127,11 @@ pub fn warning(s: &Summary, cfg: &Config) -> Option<String> {
         if !s.sensitive_zeroed.is_empty() {
             parts.push(format!("emptied {}", list_names(&s.sensitive_zeroed)));
         }
-        let named = s.sensitive_deleted.len() + s.sensitive_zeroed.len();
+        if !s.sensitive_modified.is_empty() {
+            parts.push(format!("overwrote {}", list_names(&s.sensitive_modified)));
+        }
+        let named =
+            s.sensitive_deleted.len() + s.sensitive_zeroed.len() + s.sensitive_modified.len();
         let other = (s.deleted + s.modified).saturating_sub(named);
         let mut text = parts.join(", ");
         if other > 0 {
@@ -250,13 +266,47 @@ mod tests {
         assert!(warning(&sum, &Config::default())
             .unwrap()
             .contains("emptied .env"));
-        fs::write(root.path().join(".env"), "SECRET=1").unwrap();
+        // Put back the original .env (content and mtime) from the snapshot.
+        let tree = tree_dir(&project, &meta);
+        fs::remove_file(root.path().join(".env")).unwrap();
+        crate::backend::Backend::clone_entry(
+            &ReflinkBackend,
+            &tree.join(".env"),
+            &root.path().join(".env"),
+            &mut Vec::new(),
+        )
+        .unwrap();
         fs::remove_dir_all(root.path().join("src")).unwrap();
         let sum = quick_check(&project, &meta, DEFAULT_BUDGET).unwrap();
         assert_eq!(sum.deleted, 12);
         assert!(warning(&sum, &Config::default())
             .unwrap()
             .contains("deleted 12 files"));
+    }
+
+    #[test]
+    fn same_size_overwrite_of_env_alerts() {
+        let (_s, root, project, meta) = setup();
+        let env = root.path().join(".env");
+        fs::write(&env, "SECRET=2").unwrap(); // same 8 bytes
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&env)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let sum = quick_check(&project, &meta, DEFAULT_BUDGET).unwrap();
+        assert_eq!(sum.sensitive_modified, vec![".env".to_string()]);
+        let msg = warning(&sum, &Config::default()).unwrap();
+        assert!(msg.contains("overwrote .env"), "{msg}");
+    }
+
+    #[test]
+    fn untouched_snapshot_has_no_changes() {
+        let (_s, _r, project, meta) = setup();
+        let sum = quick_check(&project, &meta, DEFAULT_BUDGET).unwrap();
+        assert_eq!(sum, Summary::default());
     }
 
     #[test]

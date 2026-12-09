@@ -39,7 +39,7 @@ Restored: 3 entries
   restored src
 ```
 
-When a command deletes or empties `.env*`, `*.db`, `*.sqlite*`, `*.pem`, `*.key`, or deletes/changes 10 or more files, Claude Code shows a warning right after it:
+When a command deletes, empties or overwrites `.env*`, `*.db`, `*.sqlite*`, `*.pem`, `*.key`, or deletes/changes 10 or more files, Claude Code shows a warning right after it:
 `⚠️ Parry: … Undo: parry undo`.
 
 ## Install
@@ -106,7 +106,7 @@ One machine, one project shape, not a benchmark. Results on other filesystems an
 - Claude Code only in this version. The slash command `/parry` was written from the docs and has not been confirmed in every Claude Code version; if it does not appear, the CLI works the same.
 - SQLite: on macOS/APFS, a snapshot taken while a single process was writing to a WAL-mode database (`dev.sqlite` + `-wal` + `-shm`) restored to a database that passed `PRAGMA integrity_check` in 50 of 50 runs (`tests/sqlite_wal.rs`). Not tested: Linux/reflink copies, multiple writers. Stop the app that holds the database before restoring it.
 - Snapshots are stored **locally and include your `.env` files**. Do not sync or back up the store folder to the cloud, and do not share it.
-- The post-command warning compares existence and file size only (to stay under 300 ms), so an overwrite that keeps the same size is not flagged. The snapshot itself is still there.
+- The post-command warning compares existence, size and mtime only (no hashing, to stay under 300 ms). A file rewritten with identical bytes still counts as changed; a change that restores the old mtime is not seen. The snapshot itself is still there.
 - A project root of `$HOME`, `/`, `/tmp`, `/var`, `/Users`, `/Volumes` or a bare volume is refused (no snapshot).
 
 ## Alternatives

@@ -175,7 +175,25 @@ fn top_level_name(src: &Path) -> String {
 fn reflink_file(src: &Path, dst: &Path) -> io::Result<()> {
     reflink_copy::reflink_or_copy(src, dst)
         .map(|_| ())
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    copy_mtime(src, dst);
+    Ok(())
+}
+
+/// Give the copy the source's mtime (reflink/copy set "now"), so that diff
+/// and the post-command alert do not see every restored file as changed.
+/// Best effort: a failure only costs a content hash later.
+fn copy_mtime(src: &Path, dst: &Path) {
+    let Ok(mtime) = fs::metadata(src).and_then(|m| m.modified()) else {
+        return;
+    };
+    let file = fs::File::options()
+        .write(true)
+        .open(dst)
+        .or_else(|_| fs::File::open(dst));
+    if let Ok(f) = file {
+        let _ = f.set_modified(mtime);
+    }
 }
 
 #[cfg(unix)]
