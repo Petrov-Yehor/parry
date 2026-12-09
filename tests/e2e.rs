@@ -455,7 +455,7 @@ fn install_uninstall() {
     let text2 = fs::read_to_string(&settings).unwrap();
     let count = text2.matches("hook --agent claude-code").count();
     assert_eq!(
-        count, 3,
+        count, 4,
         "exactly one hook per event expected, got {}",
         count
     );
@@ -954,8 +954,9 @@ fn install_adds_post_hook_idempotently_and_uninstall_removes_both() {
         );
     }
     let text = fs::read_to_string(&settings).unwrap();
-    assert_eq!(text.matches("hook --agent claude-code").count(), 3);
+    assert_eq!(text.matches("hook --agent claude-code").count(), 4);
     assert!(text.contains("/opt/parry hook --agent claude-code --event post"));
+    assert!(text.contains("/opt/parry hook --agent claude-code --event prompt"));
     assert!(text.contains("PostToolUseFailure"));
     assert!(!text.contains("/opt/old/au"));
     assert!(text.contains("/bin/foreign\"") && text.contains("/bin/foreign-post"));
@@ -1170,4 +1171,213 @@ fn gc_keeps_checkpoints_after_300_snapshots() {
     assert_eq!(unnamed, 200, "gc must trim ordinary snapshots to --keep");
 
     parry_ok(store.path(), &root, &["switch", "a"]);
+}
+
+// ---------------------------------------------------------------------------
+// v0.3: negative memory (tombstones + UserPromptSubmit hook)
+// ---------------------------------------------------------------------------
+
+fn prompt_hook(store: &Path, cwd: &Path) -> std::process::Output {
+    let payload = json!({"session_id":"t","cwd": cwd.to_string_lossy(),"hook_event_name":"UserPromptSubmit","prompt":"hi"});
+    let out = run_hook_raw(
+        store,
+        &["hook", "--agent", "claude-code", "--event", "prompt"],
+        &payload.to_string(),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    out
+}
+
+fn tombstones_out(store: &Path, proj: &Path, extra: &[&str]) -> String {
+    let out = run_ok(
+        au(store)
+            .arg("tombstones")
+            .args(extra)
+            .arg("--project")
+            .arg(proj),
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Agent runs a destructive command (pre hook snapshot), then the user undoes it.
+fn break_and_undo(store: &Path, root: &Path, command: &str, undo_args: &[&str]) {
+    hook(store, root, command);
+    fs::remove_dir_all(root.join("src")).unwrap();
+    let _ = fs::remove_file(root.join(".env"));
+    let out = undo(store, root, undo_args);
+    assert!(
+        out.status.success(),
+        "undo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn undo_records_tombstone_and_prompt_hook_tells_once() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    break_and_undo(
+        store.path(),
+        &root,
+        "rm -rf src .env",
+        &["-r", "wrong folder"],
+    );
+
+    let listed = tombstones_out(store.path(), &root, &[]);
+    assert!(
+        listed.contains("rm -rf src .env"),
+        "tombstones should list the command, got: {listed}"
+    );
+    assert!(
+        listed.contains("wrong folder"),
+        "tombstones should list the reason, got: {listed}"
+    );
+
+    let first = prompt_hook(store.path(), &root);
+    let v: serde_json::Value =
+        serde_json::from_slice(&first.stdout).expect("prompt hook stdout is JSON");
+    assert_eq!(
+        v["hookSpecificOutput"]["hookEventName"].as_str(),
+        Some("UserPromptSubmit")
+    );
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("additionalContext is a string");
+    assert!(ctx.contains("rm -rf src .env"), "ctx: {ctx}");
+    assert!(ctx.contains("deleted"), "ctx: {ctx}");
+    assert!(ctx.contains("wrong folder"), "ctx: {ctx}");
+    assert!(
+        ctx.contains("Do not repeat them without asking."),
+        "ctx: {ctx}"
+    );
+    assert!(
+        ctx.chars().count() <= 600,
+        "ctx must be <= 600 chars, got {}: {ctx}",
+        ctx.chars().count()
+    );
+
+    let second = prompt_hook(store.path(), &root);
+    assert!(
+        second.stdout.is_empty(),
+        "second prompt hook must be silent, got: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+}
+
+#[test]
+fn prompt_hook_silent_without_records_and_for_old_ones() {
+    // (a) No tombstones.jsonl at all: silent and no project created.
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    let out = prompt_hook(store.path(), &root);
+    assert!(
+        out.stdout.is_empty(),
+        "prompt hook must be silent without records, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        project_dirs(store.path()).is_empty(),
+        "prompt hook must not create a project"
+    );
+
+    // (b) A fresh record is told once; an old record is ignored.
+    break_and_undo(store.path(), &root, "rm -rf src", &[]);
+    let first = prompt_hook(store.path(), &root);
+    assert!(
+        !first.stdout.is_empty(),
+        "prompt hook should tell about the fresh rollback"
+    );
+
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let records = dirs[0].join("tombstones.jsonl");
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&records)
+        .expect("open tombstones.jsonl for append");
+    f.write_all(
+        b"{\"v\":1,\"ts\":\"2020-01-01T00:00:00.000Z\",\"undone_to\":\"x\",\"commands\":[\"old cmd\"],\"changed\":{\"deleted\":1,\"modified\":0,\"added\":0}}\n",
+    )
+    .expect("append old tombstone");
+    drop(f);
+
+    let second = prompt_hook(store.path(), &root);
+    assert!(
+        second.stdout.is_empty(),
+        "old records must not be told, got: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+}
+
+#[test]
+fn prompt_hook_exit_0_on_garbage() {
+    let store = TempDir::new().unwrap();
+    for stdin in ["not json", "{}", ""] {
+        let out = run_hook_raw(
+            store.path(),
+            &["hook", "--agent", "claude-code", "--event", "prompt"],
+            stdin,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdin={:?} must exit 0; stderr={}",
+            stdin,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "stdin={:?} stdout must be empty, got: {}",
+            stdin,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn tombstone_masks_secrets_and_clear() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let root = proj_td.path().canonicalize().unwrap();
+
+    break_and_undo(
+        store.path(),
+        &root,
+        "export API_KEY=sk-live-123 && rm -rf src",
+        &[],
+    );
+
+    let listed = tombstones_out(store.path(), &root, &[]);
+    assert!(
+        !listed.contains("sk-live-123"),
+        "tombstones output must not leak the secret, got: {listed}"
+    );
+    assert!(
+        listed.contains("API_KEY=***"),
+        "tombstones output must mask the secret, got: {listed}"
+    );
+
+    let dirs = project_dirs(store.path());
+    assert_eq!(dirs.len(), 1);
+    let records = fs::read_to_string(dirs[0].join("tombstones.jsonl")).expect("read tombstones");
+    assert!(
+        !records.contains("sk-live-123"),
+        "tombstones.jsonl must not contain the secret, got: {records}"
+    );
+
+    let cleared = tombstones_out(store.path(), &root, &["clear"]);
+    assert!(
+        cleared.contains("Removed 1"),
+        "clear should report one removed record, got: {cleared}"
+    );
+
+    let after = tombstones_out(store.path(), &root, &[]);
+    assert!(
+        after.contains("No rollbacks recorded."),
+        "tombstones should be empty after clear, got: {after}"
+    );
 }

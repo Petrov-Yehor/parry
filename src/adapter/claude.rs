@@ -155,16 +155,34 @@ fn command_contains_marker(cmd: &str) -> bool {
     cmd.contains(HOOK_MARKER)
 }
 
-/// Events we hook (all with matcher `Bash`).
-const EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+/// Events we hook and their matcher. `UserPromptSubmit` has no matcher
+/// support (docs: a matcher there is silently ignored), so its group is
+/// written without a `matcher` key.
+const EVENTS: [(&str, Option<&str>); 4] = [
+    ("PreToolUse", Some("Bash")),
+    ("PostToolUse", Some("Bash")),
+    ("PostToolUseFailure", Some("Bash")),
+    ("UserPromptSubmit", None),
+];
 
-/// Command line for an event: Pre has no suffix, Post and PostToolUseFailure add `--event post`.
+/// Command line for an event: Pre has no suffix, UserPromptSubmit adds
+/// `--event prompt`, Post and PostToolUseFailure add `--event post`.
 pub fn hook_command_for(bin: &Path, event: &str) -> String {
     let base = hook_command(bin);
-    if event != "PreToolUse" {
-        format!("{base} --event post")
-    } else {
-        base
+    match event {
+        "PreToolUse" => base,
+        "UserPromptSubmit" => format!("{base} --event prompt"),
+        _ => format!("{base} --event post"),
+    }
+}
+
+/// True if a hook group belongs to `matcher` (`None`: a group without a
+/// matcher, or with the match-all `""` / `"*"`).
+fn group_matches(el: &Value, matcher: Option<&str>) -> bool {
+    let m = el.get("matcher").and_then(|v| v.as_str());
+    match matcher {
+        Some(want) => m == Some(want),
+        None => el.get("matcher").is_none() || m == Some("") || m == Some("*"),
     }
 }
 
@@ -173,10 +191,11 @@ fn is_our_hook(h: &Value) -> bool {
         && command_contains_marker(h.get("command").and_then(|v| v.as_str()).unwrap_or(""))
 }
 
-/// Make sure `hooks.<event>` has our command in the `Bash` matcher group.
+/// Make sure `hooks.<event>` has our command in the group for `matcher`.
 fn ensure_hook(
     hooks_obj: &mut serde_json::Map<String, Value>,
     event: &str,
+    matcher: Option<&str>,
     desired: &str,
 ) -> Result<InstallOutcome> {
     let arr_val = hooks_obj
@@ -186,24 +205,24 @@ fn ensure_hook(
         .as_array_mut()
         .ok_or_else(|| anyhow!("'hooks.{event}' in settings must be an array"))?;
 
-    let idx = match arr
-        .iter()
-        .position(|el| el.get("matcher").and_then(|v| v.as_str()) == Some("Bash"))
-    {
+    let idx = match arr.iter().position(|el| group_matches(el, matcher)) {
         Some(i) => i,
         None => {
-            arr.push(json!({ "matcher": "Bash", "hooks": [] }));
+            arr.push(match matcher {
+                Some(m) => json!({ "matcher": m, "hooks": [] }),
+                None => json!({ "hooks": [] }),
+            });
             arr.len() - 1
         }
     };
     let group = arr[idx]
         .as_object_mut()
-        .ok_or_else(|| anyhow!("Bash matcher element must be a JSON object"))?;
+        .ok_or_else(|| anyhow!("'hooks.{event}' group must be a JSON object"))?;
     let list = group
         .entry("hooks".to_string())
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| anyhow!("Bash matcher 'hooks' must be an array"))?;
+        .ok_or_else(|| anyhow!("'hooks.{event}' group 'hooks' must be an array"))?;
 
     match list.iter().position(is_our_hook) {
         Some(i) => {
@@ -240,8 +259,8 @@ pub fn install(settings: &Path, bin: &Path) -> Result<InstallOutcome> {
         .ok_or_else(|| anyhow!("'hooks' in settings must be a JSON object"))?;
 
     let mut outcome = InstallOutcome::AlreadyInstalled;
-    for event in EVENTS {
-        match ensure_hook(hooks_obj, event, &hook_command_for(bin, event))? {
+    for (event, matcher) in EVENTS {
+        match ensure_hook(hooks_obj, event, matcher, &hook_command_for(bin, event))? {
             InstallOutcome::Installed => outcome = InstallOutcome::Installed,
             InstallOutcome::Updated if outcome != InstallOutcome::Installed => {
                 outcome = InstallOutcome::Updated
@@ -268,7 +287,7 @@ pub fn uninstall(settings: &Path) -> Result<bool> {
     let mut changed = false;
     if let Some(root_obj) = root.as_object_mut() {
         if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
-            for event in EVENTS {
+            for (event, matcher) in EVENTS {
                 let Some(arr) = hooks_obj.get_mut(event).and_then(|v| v.as_array_mut()) else {
                     continue;
                 };
@@ -281,10 +300,10 @@ pub fn uninstall(settings: &Path) -> Result<bool> {
                         }
                     }
                 }
-                // Drop Bash groups we emptied.
+                // Drop our-matcher groups we emptied.
                 let before = arr.len();
                 arr.retain(|el| {
-                    el.get("matcher").and_then(|v| v.as_str()) != Some("Bash")
+                    !group_matches(el, matcher)
                         || el
                             .get("hooks")
                             .and_then(|v| v.as_array())
@@ -310,20 +329,20 @@ pub fn uninstall(settings: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn event_has_our_hook(value: &Value, event: &str) -> bool {
+fn event_has_our_hook(value: &Value, event: &str, matcher: Option<&str>) -> bool {
     value
         .get("hooks")
         .and_then(|v| v.get(event))
         .and_then(|v| v.as_array())
         .is_some_and(|arr| {
             arr.iter()
-                .filter(|el| el.get("matcher").and_then(|v| v.as_str()) == Some("Bash"))
+                .filter(|el| group_matches(el, matcher))
                 .filter_map(|el| el.get("hooks").and_then(|v| v.as_array()))
                 .any(|l| l.iter().any(is_our_hook))
         })
 }
 
-/// True if our Pre, Post and PostToolUseFailure hooks are all present.
+/// True if all our hooks (Pre, Post, PostToolUseFailure, UserPromptSubmit) are present.
 pub fn is_installed(settings: &Path) -> bool {
     let Ok(bytes) = fs::read(settings) else {
         return false;
@@ -331,7 +350,9 @@ pub fn is_installed(settings: &Path) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return false;
     };
-    EVENTS.iter().all(|e| event_has_our_hook(&value, e))
+    EVENTS
+        .iter()
+        .all(|(e, m)| event_has_our_hook(&value, e, *m))
 }
 
 /// Per-event install status of our hooks: `(event, installed)`.
@@ -341,7 +362,12 @@ pub fn hook_status(settings: &Path) -> Vec<(&'static str, bool)> {
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     EVENTS
         .iter()
-        .map(|e| (*e, value.as_ref().is_some_and(|v| event_has_our_hook(v, e))))
+        .map(|(e, m)| {
+            (
+                *e,
+                value.as_ref().is_some_and(|v| event_has_our_hook(v, e, *m)),
+            )
+        })
         .collect()
 }
 
@@ -501,7 +527,7 @@ mod tests {
         install(&settings, &PathBuf::from("/new/parry")).unwrap();
         let text = fs::read_to_string(&settings).unwrap();
         // Exactly one entry per event; the legacy `au` one is replaced.
-        assert_eq!(text.matches("hook --agent claude-code").count(), 3);
+        assert_eq!(text.matches("hook --agent claude-code").count(), 4);
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
             v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
@@ -514,6 +540,12 @@ mod tests {
         assert_eq!(
             v["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"],
             "/new/parry hook --agent claude-code --event post"
+        );
+        let ups = &v["hooks"]["UserPromptSubmit"][0];
+        assert!(ups.get("matcher").is_none(), "no matcher: {ups}");
+        assert_eq!(
+            ups["hooks"][0]["command"],
+            "/new/parry hook --agent claude-code --event prompt"
         );
         assert!(is_installed(&settings));
         assert_eq!(
@@ -530,6 +562,29 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::TempDir;
+
+    #[test]
+    fn user_prompt_submit_foreign_hook_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+        install(&settings, &PathBuf::from("/p/parry")).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        let groups = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 2);
+        assert!(uninstall(&settings).unwrap());
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(
+            v["hooks"]["UserPromptSubmit"],
+            serde_json::json!([{"hooks":[{"type":"command","command":"echo hi"}]}])
+        );
+        assert!(v["hooks"].get("PreToolUse").is_none());
+    }
 
     fn write_file(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {

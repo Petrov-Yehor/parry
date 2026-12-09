@@ -42,6 +42,10 @@ Restored: 3 entries
 When a command deletes, empties or overwrites `.env*`, `*.db`, `*.sqlite*`, `*.pem`, `*.key`, or deletes/changes 10 or more files, Claude Code shows a warning right after it:
 `⚠️ Parry: … Undo: parry undo`.
 
+After an undo, the agent is told once, in its next turn, what was rolled back, so it does not simply run the same command again (a `UserPromptSubmit` hook):
+`Parry: the user rolled back your earlier command(s) "rm -rf src .env" (deleted 2, modified 0). Reason: "wrong dir". Do not repeat them without asking.`
+The reason is optional: `parry undo -r "wrong dir"`.
+
 ## Install
 
 From source (needs Rust 1.86+):
@@ -57,11 +61,11 @@ Once published to crates.io: `cargo install parry-cli --locked`.
 Then connect it to Claude Code and check:
 
 ```sh
-parry install claude-code    # hooks (PreToolUse, PostToolUse, PostToolUseFailure) + /parry command
+parry install claude-code    # hooks (PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit) + /parry command
 parry doctor                 # version, backend, hook status
 ```
 
-`install` edits `~/.claude/settings.json` (a backup is saved as `settings.json.parry.bak`, other settings and hooks are left alone; running it twice does not duplicate anything).
+`install` edits `~/.claude/settings.json` (a backup is saved as `settings.json.parry.bak`, other settings and hooks are left alone; running it twice does not duplicate anything). After upgrading Parry, run it again to add new hooks.
 
 ## Commands
 
@@ -70,6 +74,7 @@ parry doctor                 # version, backend, hook status
 | `parry list [--limit N]` | recent snapshots of the current project, newest first |
 | `parry undo` | restore the state from before the last agent command |
 | `parry undo ~N` | go N snapshots back (`pre-restore` snapshots are not counted) |
+| `parry undo -r "reason"` | same, and tell the agent why (works for `restore` and `switch` too) |
 | `parry undo <path>…` | restore only these paths from the last snapshot |
 | `parry diff <id>` | added / modified / deleted files compared to a snapshot |
 | `parry restore <id> [paths…]` | same as undo, for a specific snapshot |
@@ -77,6 +82,7 @@ parry doctor                 # version, backend, hook status
 | `parry checkpoint <name> [-m "note"] [--force]` | named snapshot that `gc` never deletes; names use `a-z 0-9 . _ -`, up to 40 characters |
 | `parry checkpoint list` / `parry checkpoint rm <name>` | list / delete checkpoints |
 | `parry switch <name>` | restore the whole project to a checkpoint; if the current state is not in any checkpoint, it is first saved as `auto-<time>` |
+| `parry tombstones` / `parry tombstones clear` | rollbacks remembered for the agent / forget them |
 | `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
 
@@ -111,6 +117,7 @@ One machine, one project shape, not a benchmark. Results on other filesystems an
 - Snapshots are stored **locally and include your `.env` files**. Do not sync or back up the store folder to the cloud, and do not share it.
 - The post-command warning compares existence, size and mtime only (no hashing, to stay under 300 ms). A file rewritten with identical bytes still counts as changed; a change that restores the old mtime is not seen. The snapshot itself is still there.
 - Checkpoints are not git branches: `.git` and excluded folders (`node_modules`, `target`, `.venv`, …) are **not** switched by `parry switch`. After switching you may need to reinstall dependencies or rebuild.
+- Rollback notes for the agent are delivered once, only within 2 hours, at most 3 at a time, and only to Claude Code. Recorded commands are cut to 200 characters and values of variables named `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*` are masked; other secrets in a command (for example a bearer token in a header) are not recognised.
 - A project root of `$HOME`, `/`, `/tmp`, `/var`, `/Users`, `/Volumes` or a bare volume is refused (no snapshot).
 
 ## Alternatives

@@ -16,7 +16,10 @@ use crate::core::journal;
 use crate::core::model::Event;
 use crate::core::restore::restore;
 use crate::core::snapshot::{create_snapshot, read_meta};
-use crate::core::store::{find_project_root, log_error, store_root, unsafe_root_reason, Project};
+use crate::core::store::{
+    find_project_root, log_error, project_id, store_root, unsafe_root_reason, Project,
+};
+use crate::core::tombstone;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -56,6 +59,9 @@ pub enum Command {
     Restore {
         snapshot_id: String,
         paths: Vec<String>,
+        /// Why it was rolled back (told to the agent once)
+        #[arg(short = 'r', long)]
+        reason: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
     },
@@ -63,6 +69,9 @@ pub enum Command {
     Undo {
         /// `~N` (optional, first) and/or relative paths to restore
         args: Vec<String>,
+        /// Why it was rolled back (told to the agent once)
+        #[arg(short = 'r', long)]
+        reason: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
     },
@@ -91,6 +100,17 @@ pub enum Command {
     /// Restore the whole project to a named checkpoint
     Switch {
         name: String,
+        /// Why it was rolled back (told to the agent once)
+        #[arg(short = 'r', long)]
+        reason: Option<String>,
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Rollbacks remembered for the agent (`tombstones clear` deletes them)
+    #[command(args_conflicts_with_subcommands = true)]
+    Tombstones {
+        #[command(subcommand)]
+        sub: Option<TombstonesCmd>,
         #[arg(long)]
         project: Option<PathBuf>,
     },
@@ -139,6 +159,15 @@ pub enum CheckpointCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum TombstonesCmd {
+    /// Delete all remembered rollbacks
+    Clear {
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Hook { .. } => Ok(()),
@@ -150,9 +179,14 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Restore {
             snapshot_id,
             paths,
+            reason,
             project,
-        } => cmd_restore(snapshot_id, paths, project),
-        Command::Undo { args, project } => cmd_undo(args, project),
+        } => cmd_restore(snapshot_id, paths, reason, project),
+        Command::Undo {
+            args,
+            reason,
+            project,
+        } => cmd_undo(args, reason, project),
         Command::Snapshot { message, project } => cmd_snapshot(message, project),
         Command::Checkpoint {
             sub,
@@ -161,7 +195,12 @@ pub fn run(cli: Cli) -> Result<()> {
             force,
             project,
         } => cmd_checkpoint(sub, name, message, force, project),
-        Command::Switch { name, project } => cmd_switch(name, project),
+        Command::Switch {
+            name,
+            reason,
+            project,
+        } => cmd_switch(name, reason, project),
+        Command::Tombstones { sub, project } => cmd_tombstones(sub, project),
         Command::Install {
             target,
             settings,
@@ -250,7 +289,7 @@ fn resolve_snapshot_id(project: &Project, input: &str) -> Result<String> {
     }
 }
 
-fn cmd_undo(args: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+fn cmd_undo(args: Vec<String>, reason: Option<String>, project: Option<PathBuf>) -> Result<()> {
     let project = open_project(project)?;
     let (spec, paths) = match args.split_first() {
         Some((first, rest)) if first.starts_with('~') => (first.clone(), rest.to_vec()),
@@ -258,11 +297,16 @@ fn cmd_undo(args: Vec<String>, project: Option<PathBuf>) -> Result<()> {
     };
     let id = resolve_snapshot_id(&project, &spec)?;
     println!("Undoing to snapshot {id}");
-    print_restore(&project, &id, &paths)
+    print_restore(&project, &id, &paths, reason)
 }
 
-fn print_restore(project: &Project, id: &str, paths: &[String]) -> Result<()> {
-    let report = restore(project, id, paths)?;
+fn print_restore(
+    project: &Project,
+    id: &str,
+    paths: &[String],
+    reason: Option<String>,
+) -> Result<()> {
+    let report = restore_and_remember(project, id, paths, reason)?;
     println!("Pre-restore snapshot: {}", report.pre_restore_id);
     println!("Restored: {} entries", report.restored.len());
     println!("Removed: {} entries", report.removed.len());
@@ -273,6 +317,50 @@ fn print_restore(project: &Project, id: &str, paths: &[String]) -> Result<()> {
         println!("  removed  {p}");
     }
     Ok(())
+}
+
+/// Restore and remember what was rolled back (negative memory). A failure to
+/// record never fails the restore itself: a warning goes to stderr.
+fn restore_and_remember(
+    project: &Project,
+    id: &str,
+    paths: &[String],
+    reason: Option<String>,
+) -> Result<crate::core::restore::RestoreReport> {
+    let (commands, changed) = rollback_facts(project, id, paths);
+    let report = restore(project, id, paths)?;
+    remember_rollback(project, id, commands, reason, changed);
+    Ok(report)
+}
+
+/// Agent commands being undone and what they changed (computed BEFORE the restore).
+fn rollback_facts(
+    project: &Project,
+    id: &str,
+    paths: &[String],
+) -> (Vec<String>, tombstone::Changed) {
+    let commands = tombstone::commands_since(project, id);
+    let changed = read_meta(project, id)
+        .ok()
+        .and_then(|m| diff(project, &m).ok())
+        .map(|c| tombstone::count_changes(&c, paths))
+        .unwrap_or_default();
+    (commands, changed)
+}
+
+fn remember_rollback(
+    project: &Project,
+    id: &str,
+    commands: Vec<String>,
+    reason: Option<String>,
+    changed: tombstone::Changed,
+) {
+    if commands.is_empty() && changed == tombstone::Changed::default() {
+        return; // nothing was rolled back: nothing to tell the agent
+    }
+    if let Err(e) = tombstone::record(project, id, commands, reason, changed) {
+        eprintln!("warning: could not record the rollback for the agent: {e:#}");
+    }
 }
 
 /// True if the command's FIRST word is the parry binary (by name or by
@@ -430,10 +518,15 @@ fn cmd_diff(snapshot_id: String, project: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_restore(snapshot_id: String, paths: Vec<String>, project: Option<PathBuf>) -> Result<()> {
+fn cmd_restore(
+    snapshot_id: String,
+    paths: Vec<String>,
+    reason: Option<String>,
+    project: Option<PathBuf>,
+) -> Result<()> {
     let project = open_project(project)?;
     let id = resolve_snapshot_id(&project, &snapshot_id)?;
-    print_restore(&project, &id, &paths)
+    print_restore(&project, &id, &paths, reason)
 }
 
 fn cmd_snapshot(message: Option<String>, project: Option<PathBuf>) -> Result<()> {
@@ -538,9 +631,16 @@ fn cmd_checkpoint(
     }
 }
 
-fn cmd_switch(name: String, project: Option<PathBuf>) -> Result<()> {
+fn cmd_switch(name: String, reason: Option<String>, project: Option<PathBuf>) -> Result<()> {
     let project = open_project(project)?;
+    let facts = checkpoint::find(&project, &name).map(|m| {
+        let f = rollback_facts(&project, &m.id, &[]);
+        (m.id, f)
+    });
     let r = checkpoint::switch(&project, &name)?;
+    if let Some((id, (commands, changed))) = facts {
+        remember_rollback(&project, &id, commands, reason, changed);
+    }
     if let Some(auto) = &r.auto_saved {
         println!("Current state was not in any checkpoint; saved it as checkpoint {auto}");
     }
@@ -548,6 +648,38 @@ fn cmd_switch(name: String, project: Option<PathBuf>) -> Result<()> {
     println!("Pre-restore snapshot: {}", r.restore.pre_restore_id);
     println!("Restored: {} entries", r.restore.restored.len());
     println!("Removed: {} entries", r.restore.removed.len());
+    Ok(())
+}
+
+fn cmd_tombstones(sub: Option<TombstonesCmd>, project: Option<PathBuf>) -> Result<()> {
+    if let Some(TombstonesCmd::Clear { project }) = sub {
+        let project = open_project(project)?;
+        let n = tombstone::clear(&project)?;
+        println!("Removed {n} rollback record(s)");
+        return Ok(());
+    }
+    let project = open_project(project)?;
+    let items = tombstone::read_all(&project);
+    if items.is_empty() {
+        println!("No rollbacks recorded.");
+        return Ok(());
+    }
+    for t in items {
+        let cmds = if t.commands.is_empty() {
+            "(no agent commands)".to_string()
+        } else {
+            crate::core::redact::sanitize_command(&t.commands.join(" ; "), 100)
+        };
+        let reason = t
+            .reason
+            .as_deref()
+            .map(|r| format!("  reason: \"{r}\""))
+            .unwrap_or_default();
+        println!(
+            "{}  to {}  -{} ~{} +{}  {}{}",
+            t.ts, t.undone_to, t.changed.deleted, t.changed.modified, t.changed.added, cmds, reason
+        );
+    }
     Ok(())
 }
 
@@ -681,12 +813,10 @@ fn cmd_doctor(project: Option<PathBuf>) -> Result<()> {
 }
 
 pub fn run_hook(agent: &str, event: &str, stdin_text: &str) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if event == "post" {
-            try_post_hook(agent, stdin_text)
-        } else {
-            try_hook(agent, stdin_text)
-        }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match event {
+        "post" => try_post_hook(agent, stdin_text),
+        "prompt" => try_prompt_hook(agent, stdin_text),
+        _ => try_hook(agent, stdin_text),
     }));
     match result {
         Ok(Ok(())) => {}
@@ -724,6 +854,44 @@ fn try_post_hook(agent: &str, stdin_text: &str) -> Result<()> {
     };
     if let Some(msg) = alert::warning(&summary, &Config::load(&project.store)) {
         println!("{}", serde_json::json!({ "systemMessage": msg }));
+    }
+    Ok(())
+}
+
+/// UserPromptSubmit: tell the agent, once, what the user rolled back.
+/// Prints `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"..."}}`
+/// only when there is something to say.
+fn try_prompt_hook(agent: &str, stdin_text: &str) -> Result<()> {
+    if agent != "claude-code" {
+        return Err(anyhow!("unknown agent '{}'", agent));
+    }
+    let root = find_project_root(&claude::payload_cwd(stdin_text)?)?;
+    let store = store_root();
+    // Never create a project just to say nothing.
+    let records = store
+        .join("projects")
+        .join(project_id(&root))
+        .join("tombstones.jsonl");
+    if !records.exists() {
+        return Ok(());
+    }
+    let project = Project::open_in(&store, &root)?;
+    let items = tombstone::take_fresh(
+        &project,
+        chrono::Utc::now(),
+        std::time::Duration::from_secs(2 * 3600),
+        3,
+    );
+    if let Some(text) = tombstone::context_text(&items) {
+        println!(
+            "{}",
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": text
+                }
+            })
+        );
     }
     Ok(())
 }

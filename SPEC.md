@@ -222,3 +222,10 @@
 - `gc` никогда не удаляет снимки с `name` и не считает их в `keep`/минимум 5.
 - **Решение:** `parry undo` и `~N` чекпоинты **не** пропускают — это обычная точка истории; пропускаются только `pre-restore`.
 - Имя чекпоинта принимается везде, где принимается ID (порядок: `latest`, `~N`, точный ID, имя чекпоинта, префикс ID).
+
+### 14.2. Негативная память (tombstones)
+- После каждого успешного `undo`/`restore`/`switch` в `<store>/projects/<id>/tombstones.jsonl` дописывается `{v, ts, undone_to, commands, reason?, changed{deleted,modified,added}}` (формат — FORMAT.md §11). `commands` и `changed` вычисляются **до** отката; ошибка записи не ломает откат (предупреждение в stderr). Пустой откат (нет команд и изменений) не пишется.
+- Маскировка (`core/redact.rs`): `\n`/`\r`/`\t` → пробел; значение после `=` у имени `[A-Za-z0-9_-]+`, содержащего KEY/TOKEN/SECRET/PASSWORD (без учёта регистра), → `***` (значение: до парной кавычки или до пробела/`;&|)`); затем обрезка до 200 символов.
+- Хук Claude Code `UserPromptSubmit` (без matcher; сверено с docs 09.12.2026, docs/research.md): `parry hook --agent claude-code --event prompt`. Если `tombstones.jsonl` нет — пустой stdout и проект не создаётся. Иначе записи после курсора `tombstones.cursor`, не старше 2 ч, максимум 3 последних, каждая один раз; вывод `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"…"}}`, по-английски, ≤ 600 символов (каждой строке — равная доля, инструкция «Do not repeat…» в конце строки сохраняется всегда). Всегда exit 0 (exit 2 заблокировал бы промпт).
+- `parry install claude-code` ставит 4 хука (Pre/Post/PostFailure с matcher `Bash` + UserPromptSubmit без matcher), идемпотентно; `uninstall` убирает все, чужие хуки в тех же группах не трогает.
+- `parry tombstones`, `parry tombstones clear`; `-r/--reason` у `undo`, `restore`, `switch`.
