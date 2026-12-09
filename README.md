@@ -2,7 +2,29 @@
 
 Parry takes an instant snapshot of your project before every shell command an AI agent runs, and rolls back in one command.
 
-Status: **v0.2.0**, macOS (APFS) and Linux, Claude Code only. Early software; see [Limits](#limits-read-this-first).
+Status: **v0.5.0**, macOS (APFS) and Linux; Claude Code, plus Cursor, Gemini CLI and Codex (untested in the real tools). Early software; see [Limits](#limits-read-this-first).
+
+## Quick start
+
+```sh
+cargo install parry-cli --locked        # once published to crates.io; until then build from source, see Install
+brew install petrov-yehor/tap/parry     # after the Homebrew tap is created (not yet)
+
+parry install claude-code               # one command: hooks + /parry
+parry doctor                            # check: snapshot method, hooks, store permissions
+```
+
+The agent deleted your `.env` (a real session, output shortened):
+
+```console
+$ parry undo
+Undoing to snapshot 1796817152160-75268e
+Pre-restore snapshot: 1796817152195-3ea785
+  restored .env
+  restored src
+```
+
+`parry undo` itself took a snapshot first, so the undo can be undone too.
 
 ## The problem
 
@@ -96,7 +118,11 @@ parry wrap -- aider     # anything else: snapshot, run the command, warn on stde
 | `parry ui` | terminal UI: snapshots on the left (checkpoint / pre-restore marked), changed files and a line diff on the right; `↑/↓`, `Enter` files, `u` undo to the selected snapshot, `r` restore the selected file (both ask y/n), `c` new checkpoint, `q` quit |
 | `parry wrap -- <command…>` | snapshot, run the command with the same stdin/stdout and exit code, then print the warning to stderr if it did damage |
 | `parry install cursor\|gemini\|codex` / `uninstall …` | hooks for other agents (see Install) |
-| `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5) |
+| `parry gc` | remove old snapshots (keeps the 200 newest per project; deletes those older than 24 h, but always keeps the last 5); journal lines of deleted snapshots older than 30 days are dropped |
+| `parry gc --older-than 30d` | remove snapshots and journal lines older than the given age (`d`, `h`, `m`); checkpoints and the last 5 snapshots are kept |
+| `parry try -- <command…>` | macOS APFS only: run the command in a copy-on-write clone of the whole project (including `target/`, `node_modules/`); prints what changed and returns the command's exit code |
+| `parry try apply <id> [--force]` / `try discard <id>` / `try list` | copy only the changed files into the project (a `pre-apply` snapshot first, so `parry undo` reverts it; refuses if you changed the same files meanwhile, unless `--force`) / delete the sandbox / list sandboxes |
+| `parry doctor` | version, store path and permissions (expects `0700`), snapshot method found by a real trial clone (`clonefile` / `reflink` / copy), which binary each agent's hook calls, `parry` on `PATH`; no network |
 | `parry uninstall claude-code` | remove only Parry's hooks and `/parry` command |
 
 An `<id>` can be a unique prefix (4+ characters), `latest`, `~N`, or a checkpoint name. Checkpoints count as ordinary history for `undo` / `~N`. Every restore first takes a `pre-restore` snapshot of the current state, so an undo can itself be undone; if that snapshot fails, nothing is changed.
@@ -104,9 +130,9 @@ An `<id>` can be a unique prefix (4+ characters), `latest`, `~N`, or a checkpoin
 ## How it works
 
 - A Claude Code `PreToolUse` hook runs `parry hook` before each Bash call. It snapshots the top-level entries of the project (root = nearest directory with `.git`, else the working directory).
-- On macOS/APFS the snapshot uses `clonefile(2)`: copy-on-write, so it costs almost no time or disk. On other filesystems it falls back to reflink or a plain copy, limited to 20,000 files / 500 MB / 2 s per snapshot (over the limit: no snapshot is taken).
+- On macOS/APFS the snapshot uses `clonefile(2)`: copy-on-write, so it costs almost no time or disk. On other filesystems it falls back to reflink or a plain copy, limited to 20,000 files / 500 MB / 2 s per snapshot. Over the limit no snapshot is taken, but not silently: the agent session gets one warning, `parry list` shows `NO SNAPSHOT` lines, and `parry undo` says there is no snapshot instead of rolling back further than you expect.
 - Excluded from snapshots (top level only): `.git`, `node_modules`, `target`, `build`, `dist`, `.venv` and similar. `.env*` files **are** included. `.git` is never touched by a restore.
-- The hook always exits 0 and never blocks or inspects the command; errors go to `<store>/logs/parry.log`. The only exception: it skips commands whose first word is `parry` itself.
+- The hook always exits 0 and never blocks or inspects the command; errors go to `<store>/logs/parry.log`. The only exception: it skips commands whose first program is `parry` itself (also after `VAR=…` / `env …` prefixes, inside `sh -c '…'`, and `cargo run --bin parry`). Chains such as `cargo build && parry list` are still snapshotted.
 - Storage: `~/Library/Application Support/Parry` on macOS, `~/.local/share/parry` on Linux (override with `PARRY_STORE`). Format: [FORMAT.md](FORMAT.md). Architecture and invariants: [SPEC.md](SPEC.md).
 
 ### Measured speed
@@ -131,6 +157,8 @@ One machine, one project shape, not a benchmark. Results on other filesystems an
 - Snapshots are stored **locally and include your `.env` files**. Do not sync or back up the store folder to the cloud, and do not share it.
 - The post-command warning compares existence, size and mtime only (no hashing, to stay under 300 ms). A file rewritten with identical bytes still counts as changed; a change that restores the old mtime is not seen. The snapshot itself is still there.
 - Checkpoints are not git branches: `.git` and excluded folders (`node_modules`, `target`, `.venv`, …) are **not** switched by `parry switch`. After switching you may need to reinstall dependencies or rebuild.
+- `parry try` works only on macOS APFS and only when the project is on the same volume as the store. Sandboxes stay until `parry try discard`. Clone time grows with the number of files: measured 0.7–0.85 s for a 42,000-file repo with its `target/`, 4–5 ms for a 319-file project ([docs/CLONE.md](docs/CLONE.md)).
+- The rollback note for the agent (`UserPromptSubmit` hook) is checked by tests and by running the hook by hand; it has **not yet been confirmed in a live Claude Code session**.
 - Rollback notes for the agent are delivered once, only within 2 hours, at most 3 at a time, and only to Claude Code. Recorded commands are cut to 200 characters and values of variables named `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*` are masked; other secrets in a command (for example a bearer token in a header) are not recognised.
 - A project root of `$HOME`, `/`, `/tmp`, `/var`, `/Users`, `/Volumes` or a bare volume is refused (no snapshot).
 
@@ -147,6 +175,14 @@ Different tools solve overlapping problems; this is not a ranking.
 Warnings and rollback notes for Cursor/Gemini/Codex, an MCP server.
 
 ## Changelog
+
+### 0.5.0
+- `parry doctor`: real trial clone instead of guessing by filesystem name, store permissions, which binary each agent hook calls (catches a stale hook after an upgrade), `parry` on `PATH`.
+- The store is now created with `0700` permissions (snapshots contain `.env` files); existing stores are fixed on the next run.
+- Projects too large for a copy snapshot: one warning per session, `NO SNAPSHOT` lines in `parry list`, honest `parry undo` (journal lines get an optional `skipped` field; format is still version 1).
+- `parry gc --older-than 30d`; every `gc` also drops journal lines of long-deleted snapshots, so the journal does not grow forever.
+- `parry try -- <command>` / `try apply` / `try discard` / `try list`: copy-on-write sandbox (macOS APFS).
+- Parry's own commands are no longer snapshotted when run as `VAR=… parry …`, `env … parry …`, `sh -c 'parry …'` or `cargo run --bin parry`.
 
 ### 0.4.0
 - `parry install cursor | gemini | codex` (pre-command snapshots; formats from the official docs, not yet tested in the real tools).
