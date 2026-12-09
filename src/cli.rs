@@ -162,6 +162,11 @@ pub enum Command {
         keep: Option<usize>,
         #[arg(long)]
         max_age: Option<u64>,
+        /// Remove snapshots and journal lines older than this (e.g. 30d, 12h,
+        /// 90m). Named checkpoints and the newest 5 snapshots are kept.
+        /// Without it, journal lines older than 30d are compacted.
+        #[arg(long, value_name = "AGE")]
+        older_than: Option<String>,
         #[arg(long)]
         project: Option<PathBuf>,
     },
@@ -246,8 +251,9 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Gc {
             keep,
             max_age,
+            older_than,
             project,
-        } => cmd_gc(keep, max_age, project),
+        } => cmd_gc(keep, max_age, older_than, project),
         Command::Doctor { project } => cmd_doctor(project),
     }
 }
@@ -1183,18 +1189,38 @@ fn cmd_uninstall(target: String, settings: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn cmd_gc(keep: Option<usize>, max_age: Option<u64>, project: Option<PathBuf>) -> Result<()> {
+fn cmd_gc(
+    keep: Option<usize>,
+    max_age: Option<u64>,
+    older_than: Option<String>,
+    project: Option<PathBuf>,
+) -> Result<()> {
+    let older_ms = match older_than.as_deref() {
+        Some(t) => Some(gc::parse_age(t).ok_or_else(|| {
+            anyhow!("bad --older-than '{t}': expected a number with d, h or m (e.g. 30d)")
+        })?),
+        None => None,
+    };
     let project = open_project(project)?;
     let cfg = Config::load(&project.store);
-    let report = gc::gc(
+    let snapshot_age_ms = match (older_ms, max_age) {
+        (Some(ms), _) => ms,
+        (None, h) => h.unwrap_or(cfg.max_age_hours).saturating_mul(3_600_000),
+    };
+    let journal_ms = older_ms.unwrap_or(gc::JOURNAL_DAYS_DEFAULT * 86_400_000);
+    let report = gc::gc_with(
         &project,
         keep.unwrap_or(cfg.keep),
-        max_age.unwrap_or(cfg.max_age_hours),
+        snapshot_age_ms,
+        journal_ms,
     )?;
     if report.skipped_locked {
         println!("Skipped: project is locked");
     } else {
-        println!("Removed {}, kept {}", report.removed, report.kept);
+        println!(
+            "Removed {}, kept {}; journal lines removed {}",
+            report.removed, report.kept, report.journal_removed
+        );
     }
     Ok(())
 }

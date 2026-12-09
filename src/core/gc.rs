@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
-use crate::core::model::SnapshotMeta;
+use crate::core::model::{JournalEntry, SnapshotMeta};
 use crate::core::snapshot::remove_snapshot_files;
 use crate::core::store::Project;
 
@@ -15,11 +15,15 @@ const MIN_KEEP: usize = 5;
 /// are left alone — they may be a snapshot currently being written.
 const LEFTOVER_GRACE_MS: u64 = 60 * 60 * 1000; // 1 hour
 
+/// Default retention for journal lines whose snapshot is gone: 30 days.
+pub const JOURNAL_DAYS_DEFAULT: u64 = 30;
+
 #[derive(Debug, Default)]
 pub struct GcReport {
     pub removed: usize,
     pub kept: usize,
     pub skipped_locked: bool,
+    pub journal_removed: usize,
 }
 
 fn now_ms() -> u64 {
@@ -34,6 +38,27 @@ fn now_ms() -> u64 {
 fn parse_epoch_ms(id: &str) -> Option<u64> {
     let prefix = id.split('-').next()?;
     prefix.parse::<u64>().ok()
+}
+
+/// Parse an age string like `"30d"`, `"12h"`, `"90m"` into milliseconds.
+/// Only integer values >= 1 with a lowercase `d`/`h`/`m` suffix are accepted;
+/// anything else returns `None`.
+pub fn parse_age(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    let (num, suffix) = s.split_at(s.len() - 1);
+    let n: u64 = num.parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    let unit_ms: u64 = match suffix {
+        "d" => 24 * 3600 * 1000,
+        "h" => 3600 * 1000,
+        "m" => 60 * 1000,
+        _ => return None,
+    };
+    n.checked_mul(unit_ms)
 }
 
 /// Sort key: prefer numeric epoch-ms, fall back to string ordering.
@@ -101,7 +126,98 @@ fn sweep_leftovers(project: &Project, now: u64) {
     }
 }
 
+/// Drop journal lines that are older than `older_than_ms` AND whose snapshot
+/// is gone (empty `snapshot_id`, or no `meta.json` for it). Lines of existing
+/// snapshots (including named checkpoints) and unparseable lines are kept.
+/// Blank lines are dropped. Returns the number of removed lines.
+///
+/// Concurrency: lines appended by a hook between our read and our write are
+/// preserved by re-reading the file and appending the tail beyond `len0`.
+pub fn compact_journal(project: &Project, older_than_ms: u64, now: u64) -> Result<usize> {
+    let path = project.journal_path();
+    if !path.exists() {
+        return Ok(0);
+    }
+    let data = fs::read(&path)?;
+    let len0 = data.len();
+
+    let cutoff = now.saturating_sub(older_than_ms);
+
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut removed = 0usize;
+    for line in data.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let line = if line.last() == Some(&b'\r') {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let drop = match serde_json::from_slice::<JournalEntry>(line) {
+            Ok(e) => {
+                let old = chrono::DateTime::parse_from_rfc3339(&e.ts)
+                    .map(|dt| (dt.timestamp_millis() as u64) < cutoff)
+                    .unwrap_or(false);
+                let gone = if e.snapshot_id.is_empty() {
+                    true
+                } else {
+                    !project
+                        .snapshots_dir()
+                        .join(&e.snapshot_id)
+                        .join("meta.json")
+                        .exists()
+                };
+                old && gone
+            }
+            Err(_) => false,
+        };
+        if drop {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+
+    if removed == 0 {
+        return Ok(0);
+    }
+
+    let mut content: Vec<u8> = Vec::new();
+    for line in &kept {
+        content.extend_from_slice(line);
+        content.push(b'\n');
+    }
+
+    // Preserve lines appended concurrently (beyond our original read).
+    if let Ok(now_bytes) = fs::read(&path) {
+        if now_bytes.len() > len0 {
+            content.extend_from_slice(&now_bytes[len0..]);
+        }
+    }
+
+    crate::core::store::write_atomic(&path, &content)?;
+    Ok(removed)
+}
+
 pub fn gc(project: &Project, keep: usize, max_age_hours: u64) -> Result<GcReport> {
+    gc_with(
+        project,
+        keep,
+        max_age_hours.saturating_mul(3600 * 1000),
+        JOURNAL_DAYS_DEFAULT * 24 * 3600 * 1000,
+    )
+}
+
+pub fn gc_with(
+    project: &Project,
+    keep: usize,
+    max_age_ms: u64,
+    journal_older_than_ms: u64,
+) -> Result<GcReport> {
     // (1) Non-blocking exclusive lock. If busy — silently skip.
     let _guard = match project.lock_exclusive(true)? {
         Some(g) => g,
@@ -114,17 +230,13 @@ pub fn gc(project: &Project, keep: usize, max_age_hours: u64) -> Result<GcReport
     };
 
     let now = now_ms();
-    let max_age_ms = max_age_hours.saturating_mul(3600).saturating_mul(1000);
 
     // (2) Enumerate real snapshots, newest first.
     let snapshots = list_existing(project);
 
     // (2b) Sweep unfinished leftovers (no readable meta.json, old enough).
     sweep_leftovers(project, now);
-    crate::core::alert::sweep_pending(
-        project,
-        std::time::Duration::from_secs(max_age_hours.saturating_mul(3600)),
-    );
+    crate::core::alert::sweep_pending(project, std::time::Duration::from_millis(max_age_ms));
 
     // (3) Retention. Named checkpoints are never deleted and are not counted
     // toward MIN_KEEP / keep; they are simply reported as kept.
@@ -150,6 +262,9 @@ pub fn gc(project: &Project, keep: usize, max_age_hours: u64) -> Result<GcReport
         }
     }
 
+    // (4) Compact the journal: drop old lines whose snapshot is gone.
+    report.journal_removed = compact_journal(project, journal_older_than_ms, now)?;
+
     Ok(report)
 }
 
@@ -157,7 +272,8 @@ pub fn gc(project: &Project, keep: usize, max_age_hours: u64) -> Result<GcReport
 mod tests {
     use super::*;
     use crate::backend::reflink::ReflinkBackend;
-    use crate::core::model::Event;
+    use crate::core::journal;
+    use crate::core::model::{Event, FORMAT_VERSION};
     use crate::core::snapshot::{create_snapshot_with, SnapshotOptions};
     use crate::core::store::Project;
     use std::fs;
@@ -191,6 +307,108 @@ mod tests {
             Ok(s) => s.lines().filter(|l| !l.trim().is_empty()).count(),
             Err(_) => 0,
         }
+    }
+
+    fn old_entry(
+        project: &Project,
+        snapshot_id: &str,
+        name: Option<&str>,
+        skipped: Option<&str>,
+    ) -> JournalEntry {
+        JournalEntry {
+            v: FORMAT_VERSION,
+            ts: "2020-01-01T00:00:00.000Z".to_string(),
+            project_id: project.id.clone(),
+            snapshot_id: snapshot_id.to_string(),
+            agent: "test".to_string(),
+            session_id: None,
+            action: "bash".to_string(),
+            command: Some("rm x".to_string()),
+            name: name.map(|s| s.to_string()),
+            skipped: skipped.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn parse_age_cases() {
+        assert_eq!(parse_age("30d"), Some(30 * 86_400_000));
+        assert_eq!(parse_age("12h"), Some(12 * 3_600_000));
+        assert_eq!(parse_age("90m"), Some(90 * 60_000));
+        assert_eq!(parse_age("30"), None);
+        assert_eq!(parse_age("0d"), None);
+        assert_eq!(parse_age(""), None);
+        assert_eq!(parse_age("-1d"), None);
+        assert_eq!(parse_age("3w"), None);
+        assert_eq!(parse_age("30д"), None);
+    }
+
+    #[test]
+    fn compact_removes_old_lines_of_gone_snapshots() {
+        let (_s, _r, project) = make_project();
+        for _ in 0..3 {
+            journal::append(
+                &project,
+                &old_entry(&project, "1577836800000-aaaaaa", None, None),
+            )
+            .unwrap();
+        }
+        journal::append(
+            &project,
+            &old_entry(&project, "", None, Some("too large: x")),
+        )
+        .unwrap();
+        snap(&project, "new");
+
+        let removed = compact_journal(&project, 30 * 86_400_000, now_ms()).unwrap();
+        assert_eq!(removed, 4);
+        assert_eq!(journal_lines(&project), 1);
+    }
+
+    #[test]
+    fn compact_keeps_old_lines_of_existing_snapshots() {
+        let (_s, _r, project) = make_project();
+        let m = snap(&project, "cp");
+        journal::append(&project, &old_entry(&project, &m.id, Some("keep"), None)).unwrap();
+
+        let removed = compact_journal(&project, 30 * 86_400_000, now_ms()).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(journal_lines(&project), 2);
+    }
+
+    #[test]
+    fn compact_keeps_garbage_and_missing_file() {
+        let (_s, _r, project) = make_project();
+        // Missing file -> Ok(0).
+        assert_eq!(
+            compact_journal(&project, 30 * 86_400_000, now_ms()).unwrap(),
+            0
+        );
+
+        fs::write(project.journal_path(), b"not json\n").unwrap();
+        journal::append(
+            &project,
+            &old_entry(&project, "1577836800000-bbbbbb", None, None),
+        )
+        .unwrap();
+
+        let removed = compact_journal(&project, 30 * 86_400_000, now_ms()).unwrap();
+        assert_eq!(removed, 1);
+        let text = fs::read_to_string(project.journal_path()).unwrap();
+        assert!(text.contains("not json"));
+    }
+
+    #[test]
+    fn gc_with_reports_journal_removed() {
+        let (_s, _r, project) = make_project();
+        for _ in 0..2 {
+            journal::append(
+                &project,
+                &old_entry(&project, "1577836800000-cccccc", None, None),
+            )
+            .unwrap();
+        }
+        let report = gc_with(&project, 200, 24 * 3_600_000, 30 * 86_400_000).unwrap();
+        assert_eq!(report.journal_removed, 2);
     }
 
     #[test]

@@ -1801,3 +1801,59 @@ fn too_large_after_real_snapshot_undo_refuses_by_default() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("warning: Parry took NO snapshot"));
     assert!(proj.join("README.md").exists());
 }
+
+// ---------------------------------------------------------------------------
+// v0.5 A3: gc --older-than compacts the journal, keeps named checkpoints
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_older_than_compacts_journal_and_keeps_checkpoints() {
+    let store = TempDir::new().unwrap();
+    let proj_td = make_project();
+    let proj = proj_td.path().canonicalize().unwrap();
+
+    run_ok(
+        au(store.path())
+            .args(["checkpoint", "base", "--project"])
+            .arg(&proj),
+    );
+    let pdir = fs::read_dir(store.path().join("projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let journal = pdir.join("journal.jsonl");
+    // An old line of a snapshot that gc removed long ago, and an old skipped line.
+    let mut text = fs::read_to_string(&journal).unwrap();
+    text.push_str(r#"{"v":1,"ts":"2020-01-01T00:00:00.000Z","project_id":"x","snapshot_id":"1577836800000-aaaaaa","agent":"claude-code","session_id":null,"action":"bash","command":"rm -rf old"}"#);
+    text.push('\n');
+    text.push_str(r#"{"v":1,"ts":"2020-01-01T00:00:00.000Z","project_id":"x","snapshot_id":"","agent":"claude-code","session_id":null,"action":"bash","command":"ls","skipped":"too large: x"}"#);
+    text.push('\n');
+    fs::write(&journal, text).unwrap();
+
+    let out = run_ok(
+        au(store.path())
+            .args(["gc", "--older-than", "30d", "--project"])
+            .arg(&proj),
+    );
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("journal lines removed 2"), "{out}");
+    let left = fs::read_to_string(&journal).unwrap();
+    assert_eq!(left.lines().count(), 1, "{left}");
+    assert!(left.contains("\"name\":\"base\""), "{left}");
+    let cps = run_ok(
+        au(store.path())
+            .args(["checkpoint", "list", "--project"])
+            .arg(&proj),
+    );
+    assert!(String::from_utf8_lossy(&cps.stdout).contains("base"));
+
+    let bad = au(store.path())
+        .args(["gc", "--older-than", "30", "--project"])
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("bad --older-than"));
+}
